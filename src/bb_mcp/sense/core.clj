@@ -15,7 +15,8 @@
    `notifications/claude/channel` with {:content string :meta {k string}};
    meta keys are letters, digits and underscore only."
   (:require [clojure.edn :as edn]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [propolis.core.jsonrpc :as jsonrpc]))
 
 ;;; ===========================================================================
 ;;; The channel notification
@@ -109,10 +110,9 @@
 (defn sense->notification
   "ONE `notifications/claude/channel` message carrying `sense`."
   [sense]
-  {:jsonrpc "2.0"
-   :method channel-method
-   :params {:content (sense-content sense)
-            :meta (sense-meta sense)}})
+  (jsonrpc/notification channel-method
+                        {:content (sense-content sense)
+                         :meta (sense-meta sense)}))
 
 ;;; ===========================================================================
 ;;; The drain request and its reply

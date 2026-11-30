@@ -2,10 +2,11 @@
   "Portable OpenClaw ACP JSON-RPC message helpers.
 
    `exchange!` is injected so the same client works over bb-mcp stdio,
-   cljw TCP, JVM sockets, or a ClojureScript transport.")
+   cljw TCP, JVM sockets, or a ClojureScript transport."
+  (:require [propolis.core.jsonrpc :as jsonrpc]))
 
 (defn rpc-request [id method params]
-  {:jsonrpc "2.0" :id id :method method :params (or params {})})
+  (jsonrpc/request id method (or params {})))
 
 (defn initialize [id client-info]
   (rpc-request id "initialize" client-info))
