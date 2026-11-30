@@ -4,6 +4,7 @@
             [bb-mcp.core :as core]
             [bb-mcp.tool :as tool]
             [bb-mcp.protocol :as proto]
+            [bb-mcp.resources :as resources]
             [bb-mcp.sense.receptor :as receptor]
             [malli.core :as m]
             [propolis.mcp.schema :as mcp-schema]))
@@ -239,7 +240,13 @@
             :error {:code -32601 :message "Unknown tool: nope"}}
            (proto/json-rpc-error 9 :jsonrpc/method-not-found "Unknown tool: nope"))))
   (testing "legacy resource-not-found preserves bb-mcp wire text"
-    (let [response (core/handle-method {:method "resources/read" :id 4
-                                        :params {:uri "workflow://missing"}})]
+    ;; An injected source that knows no resource: the default source asks a
+    ;; live host, which a test run may not have.
+    (let [response (binding [resources/*source*
+                             (reify resources/ResourceSource
+                               (list-resources [_] [])
+                               (read-resource [_ _] nil))]
+                     (core/handle-method {:method "resources/read" :id 4
+                                          :params {:uri "workflow://missing"}}))]
       (is (= -32002 (get-in response [:error :code])))
       (is (= "Resource not found: workflow://missing" (get-in response [:error :message]))))))
