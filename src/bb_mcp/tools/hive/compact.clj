@@ -8,7 +8,8 @@
    BB_MCP_TOOL_SCHEMA=compact this head advertises only the tool's CORE
    parameters, the ones its own tool-def declares, keeps the schema open, and
    says in the description where the per-command ones are listed. Routing is
-   untouched: every parameter is still forwarded and still accepted.")
+   untouched: every parameter is still forwarded and still accepted."
+  (:require [clojure.string]))
 
 (def modes
   "Recognised values of BB_MCP_TOOL_SCHEMA."
@@ -43,16 +44,45 @@
     "allowed-removed-edges" "allowed-missing-requires" "qns"
     "target-alias" "remove-source-if-unused?"})
 
+(def ^:private max-named-chars
+  "Longest `Not listed:` sentence a compact hint carries; past it the names
+   are cut with `...` and `<command> help` names the rest."
+  300)
+
+(defn- owners
+  "The commands a property description tags as its owners, `[search, fetch]
+   Max results` -> [\"search\" \"fetch\"]; [\"other\"] when untagged."
+  [prop]
+  (if-let [[_ tag] (re-find #"^\s*\[([^\]]+)\]" (str (:description prop)))]
+    (mapv clojure.string/trim (clojure.string/split tag #","))
+    ["other"]))
+
+(defn- dropped-names-text
+  "DROPPED property names of FULL-PROPS grouped by the command their
+   description tags, `search (categories, scrape_results); scrape (url)`,
+   capped at `max-named-chars`."
+  [full-props dropped]
+  (let [by-cmd (reduce (fn [acc k]
+                         (reduce #(update %1 %2 (fnil conj (sorted-set)) (name k))
+                                 acc (owners (get full-props k))))
+                       (sorted-map) dropped)
+        s      (clojure.string/join "; " (for [[cmd ps] by-cmd]
+                                           (str cmd " (" (clojure.string/join ", " ps) ")")))]
+    (if (> (count s) max-named-chars) (str (subs s 0 max-named-chars) "...") s)))
+
 (defn- hint
   "The description suffix for a compacted tool NAME that dropped DROPPED
-   parameters. Only `code` carries carto commands, so only its hint names
-   `carto describe`."
-  [name dropped]
+   parameters of FULL-PROPS: how many, their names per command, and where
+   one command's params are documented. Only `code` carries carto commands,
+   so only its hint names `carto describe`."
+  [name full-props dropped]
   (str " Compact schema: only the shared parameters are listed here; each command"
-       " also accepts its own (" dropped " more). command='help' lists the commands"
+       " also accepts its own (" (count dropped) " more). command='help' lists the commands,"
+       " command='<command> help' one command's params"
        (if (= "code" name)
          "; for a carto command, command='carto describe' of='<command>' returns its :params."
-         ".")))
+         ".")
+       " Not listed: " (dropped-names-text full-props dropped) "."))
 
 (defn compact-tool
   "TOOL with :schema reduced to CORE-SCHEMA's properties, open to further
@@ -72,4 +102,4 @@
              :schema (assoc schema
                             :properties (select-keys full-props visible)
                             :additionalProperties true)
-             :description (str description (hint name (count dropped)))))))
+             :description (str description (hint name full-props dropped))))))

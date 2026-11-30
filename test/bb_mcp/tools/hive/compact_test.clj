@@ -52,6 +52,28 @@
                                             core))
                      "command='carto describe' of='<command>' returns its :params")))))
 
+(deftest compact-hint-names-the-dropped-params-per-command
+  (let [web  {:name "web" :description "Web."
+              :schema {:type "object"
+                       :properties {"command"        {:type "string"}
+                                    "query"          {:type "string" :description "[search] Query"}
+                                    "categories"     {:type "array" :description "[search] Narrow"}
+                                    "scrape_results" {:type "boolean" :description "[search] Scrape"}
+                                    "url"            {:type "string" :description "[fetch, scrape] URL"}
+                                    "extra"          {:type "string" :description "untagged"}}}}
+        core {:type "object" :properties {"command" {:type "string"} "query" {:type "string"}}}
+        d    (:description (compact/compact-tool web core))]
+    (is (.contains ^String d "command='<command> help' one command's params"))
+    (is (.endsWith ^String d
+                   " Not listed: fetch (url); other (extra); scrape (url); search (categories, scrape_results)."))
+    (testing "a long list is capped"
+      (let [many (into {"command" {:type "string"}}
+                       (for [i (range 80)] [(str "param_number_" i) {:description "[cmd] p"}]))
+            d    (:description (compact/compact-tool {:name "big" :description "B." :schema {:properties many}}
+                                                     {:properties {"command" {:type "string"}}}))]
+        (is (.endsWith ^String d "..."))
+        (is (< (count d) 700))))))
+
 (deftest compact-tool-is-identity-when-nothing-would-change
   (testing "no core schema known"
     (is (= full (compact/compact-tool full nil))))

@@ -15,7 +15,10 @@
             [bb-mcp.resources :as resources]
             [bb-mcp.inflight :as inflight]
             [bb-mcp.tools.always-load :as always-load]
-            [bb-mcp.tools.route-map :as route-map]))
+            [bb-mcp.tools.route-map :as route-map]
+            [propolis.core.errors :as errors]
+            [propolis.mcp.revisions :as revisions]
+            [propolis.mcp.results :as results]))
 
 ;; Tool call logging — tail -f /tmp/bb-mcp.log to see MCP traffic
 (def ^:private log-file (str "/tmp/bb-mcp-" (System/getProperty "user.name") ".log"))
@@ -266,30 +269,28 @@
               #(piggyback/append (str %) (*drain-fn* name (inject-agent-context arguments)))))))
 
 (defn- call-tool
-  "Resolve, invoke, log, and build the tools/call response for `name`.
-
-   Results of native calls queued with async:true ride out on whatever call
-   comes next, forwarded or native, so the caller need not know which head
-   ran the work."
+  "Resolve, invoke, log, and build the tools/call response for `name`."
   [id name arguments]
   (let [t0 (System/currentTimeMillis)]
     (if-let [t (find-tool name)]
       (let [{:keys [result error?]} (guarded-invoke t name arguments)
-            result   (piggyback/append (str result) (async/drain!))
+            result (piggyback/append (str result) (async/drain!))
             response (proto/tool-call-response id result error?)]
         (log-tool-call name arguments response (- (System/currentTimeMillis) t0))
         response)
-      (proto/json-rpc-error id -32601 (str "Unknown tool: " name)))))
+      (proto/json-rpc-error id :jsonrpc/method-not-found (str "Unknown tool: " name)))))
 
 ;; Message handlers
 (defmulti handle-method :method)
 
 (defmethod handle-method "initialize"
-  ;; THE initialize response. `:session/capabilities` is what this session's
-  ;; receptor adds (run-server attaches it); absent, the base set alone.
-  [{:keys [id] :session/keys [capabilities]}]
-  (proto/initialize-response id (or capabilities {})
-                             (route-map/from-env (->> (get-tools) (remove tool/deprecated?) (map tool/tool-spec)))))
+  [{:keys [id params] :session/keys [capabilities]}]
+  (let [requested (or (:protocolVersion params) proto/protocol-version)
+        negotiated (revisions/negotiate proto/supported-revisions :initialize requested)]
+    (if (errors/error? negotiated)
+      (errors/->jsonrpc id negotiated)
+      (proto/initialize-response id (or capabilities {})
+                                 (route-map/from-env (->> (get-tools) (remove tool/deprecated?) (map tool/tool-spec)))))))
 
 (defmethod handle-method "initialized" [_]
   nil) ;; Notification, no response
@@ -305,25 +306,26 @@
   (try
     (proto/resources-list-response id (resources/list-resources resources/*source*))
     (catch Exception e
-      (proto/json-rpc-error id -32603 (str "Resource source unavailable: " (ex-message e))))))
+      (proto/json-rpc-error id :jsonrpc/internal-error (str "Resource source unavailable: " (ex-message e))))))
 
 (defmethod handle-method "resources/read" [{:keys [id params]}]
   (let [uri (:uri params)]
     (if-not (and (string? uri) (not (str/blank? uri)))
-      (proto/json-rpc-error id -32602 "Resource URI must be a non-blank string")
+      (proto/json-rpc-error id :jsonrpc/invalid-params "Resource URI must be a non-blank string")
       (try
         (if-let [content (resources/read-resource resources/*source* uri)]
           (proto/resources-read-response id content)
-          (proto/json-rpc-error id -32002 (str "Resource not found: " uri)))
+          (errors/->jsonrpc id (assoc (results/resource-not-found proto/protocol-version uri)
+                                      :message (str "Resource not found: " uri))))
         (catch Exception e
-          (proto/json-rpc-error id -32603 (str "Resource read failed: " (ex-message e))))))))
+          (proto/json-rpc-error id :jsonrpc/internal-error (str "Resource read failed: " (ex-message e))))))))
 
 (defmethod handle-method "prompts/list" [{:keys [id]}]
   (proto/json-rpc-response id {:prompts []}))
 
 (defmethod handle-method :default [{:keys [id method]}]
   (if id
-    (proto/json-rpc-error id -32601 (str "Method not found: " method))
+    (proto/json-rpc-error id :jsonrpc/method-not-found (str "Method not found: " method))
     nil)) ;; Ignore unknown notifications
 
 ;; Main loop
@@ -351,10 +353,7 @@
   (select-receptor init-request))
 
 (defn- answer-safely
-  "The response to `msg`, or, when handling it throws ANY Throwable (a
-   StackOverflowError or an AssertionError as much as an Exception), a
-   -32603 error for a request and nothing for a notification. One request
-   can never end the session; the cause goes to stderr."
+  "Answer a request; exceptions become a JSON-RPC internal error."
   [msg]
   (try
     (handle-method msg)
@@ -363,7 +362,7 @@
         (println (str "bb-mcp: " (:method msg) " failed: "
                       (.getName (class t)) ": " (ex-message t))))
       (when (some? (:id msg))
-        (proto/json-rpc-error (:id msg) -32603
+        (proto/json-rpc-error (:id msg) :jsonrpc/internal-error
                               (str "Internal error: " (.getName (class t))
                                    (when-let [m (ex-message t)] (str ": " m))))))))
 
@@ -380,8 +379,9 @@
 (defn- call-failed
   "The response for a `tools/call` whose worker threw past `call-tool`."
   [id ^Throwable e]
-  (proto/json-rpc-error id -32603 (str "Internal error: "
-                                       (or (ex-message e) (.getName (class e))))))
+  (proto/json-rpc-error id :jsonrpc/internal-error
+                        (str "Internal error: "
+                             (or (ex-message e) (.getName (class e))))))
 
 (defn- concurrent-call?
   "True for a message answered from a worker rather than inline: a
