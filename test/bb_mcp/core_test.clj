@@ -4,7 +4,9 @@
             [bb-mcp.core :as core]
             [bb-mcp.tool :as tool]
             [bb-mcp.protocol :as proto]
-            [bb-mcp.sense.receptor :as receptor]))
+            [bb-mcp.sense.receptor :as receptor]
+            [malli.core :as m]
+            [propolis.mcp.schema :as mcp-schema]))
 
 (def ^:private t1 (tool/native-tool {:name "t1"} (fn [_] {:result "1" :error? false})))
 (def ^:private t2 (tool/native-tool {:name "t2"} (fn [_] {:result "2" :error? false})))
@@ -107,7 +109,7 @@
                                                  (fn [a] {:result (:x a) :error? false}))])]
       (is (= {:jsonrpc "2.0"
               :id 7
-              :result {:content [{:type "text" :text "1"}] :isError false}}
+              :result {:content [{:type "text" :text "1"}]}}
              (#'core/call-tool 7 "echo" {:x 1}))))))
 
 (deftest call-tool-throwing-test
@@ -120,9 +122,9 @@
         (is (str/starts-with? (get-in resp [:result :content 0 :text]) "Error: "))))))
 
 (deftest unknown-tool-test
-  (testing "an unresolved tool routes through the multimethod to a -32601 error"
+  (testing "an unresolved tool uses the JSON-RPC method-not-found error table"
     (with-redefs [core/get-tools (constantly [])]
-      (is (= (proto/json-rpc-error 9 -32601 "Unknown tool: nope")
+      (is (= (proto/json-rpc-error 9 :jsonrpc/method-not-found "Unknown tool: nope")
              (core/handle-method {:method "tools/call" :id 9 :params {:name "nope"}}))))))
 
 (deftest dispatch-default-test
@@ -213,3 +215,31 @@
       (is (true? (get-in (core/handle-method {:method "tools/call" :id 2
                                               :params {:name "echo" :arguments "oops"}})
                          [:result :isError]))))))
+
+(deftest mcp-wire-results-conform-to-propolis-schemas
+  (let [revision proto/protocol-version
+        initialize (proto/initialize-response 1)
+        tools-list (proto/tools-list-response 2 [{:name "echo"
+                                                  :description "Echo input"
+                                                  :schema {:type "object" :properties {}}}])
+        tool-call (proto/tool-call-response 3 "hello" false)]
+    (testing "initialize response result conforms"
+      (is (m/validate (mcp-schema/schema-for :initialize-result revision)
+                      (:result initialize))))
+    (testing "tools/list response result conforms"
+      (is (m/validate (mcp-schema/schema-for :list-tools-result revision)
+                      (:result tools-list))))
+    (testing "tools/call response result conforms"
+      (is (m/validate (mcp-schema/schema-for :call-tool-result revision)
+                      (:result tool-call))))))
+
+(deftest protocol-error-values-use-propolis-errors
+  (testing "the reserved method-not-found code is owned by propolis"
+    (is (= {:jsonrpc "2.0" :id 9
+            :error {:code -32601 :message "Unknown tool: nope"}}
+           (proto/json-rpc-error 9 :jsonrpc/method-not-found "Unknown tool: nope"))))
+  (testing "legacy resource-not-found preserves bb-mcp wire text"
+    (let [response (core/handle-method {:method "resources/read" :id 4
+                                        :params {:uri "workflow://missing"}})]
+      (is (= -32002 (get-in response [:error :code])))
+      (is (= "Resource not found: workflow://missing" (get-in response [:error :message]))))))
