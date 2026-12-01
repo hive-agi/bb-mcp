@@ -14,7 +14,8 @@ bb-mcp is a lightweight MCP server written in Babashka (Clojure) that bridges Cl
 | File | Purpose |
 |------|---------|
 | `src/bb_mcp/core.clj` | Main entry, MCP message loop, tool registry |
-| `src/bb_mcp/protocol.clj` | JSON-RPC protocol (stdio communication) |
+| `src/bb_mcp/protocol.clj` | JSON-RPC protocol (stdio communication), MCP revisions served, result builders |
+| `src/bb_mcp/tool_sources.clj` | Public seam: extensions register tool sources (`BB_MCP_EXTENSIONS`) |
 
 bb-mcp never spawns hive-mcp: it is a client of an nREPL the hive-mcp JVM
 already serves (port 7910 by default).

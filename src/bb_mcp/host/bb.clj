@@ -118,6 +118,12 @@
       (.configureBlocking ch false)
       (vreset! sel (Selector/open))
       (let [key (.register ch ^Selector @sel SelectionKey/OP_CONNECT)]
+        ;; The wait below is for a connect the kernel leaves in progress. No
+        ;; test reaches it on Linux, and none can: there a non-blocking Unix
+        ;; connect never stays in progress. It either completes at once, or
+        ;; a full backlog fails it at once with EAGAIN, which `.connect`
+        ;; throws (see a-unix-connect-is-bounded-on-a-full-backlog). The wait
+        ;; is kept for kernels that do report a pending Unix connect.
         (when-not (.connect ch addr)
           (await-ready! @sel key SelectionKey/OP_CONNECT connect-timeout)
           (when-not (.finishConnect ch)

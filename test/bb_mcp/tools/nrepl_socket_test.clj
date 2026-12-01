@@ -4,6 +4,7 @@
    temp dir, speaking just enough bencode to answer one eval. JVM/babashka
    only (a host suite): the fake needs java.nio."
   (:require [clojure.test :refer [deftest is testing]]
+            [clojure.string :as str]
             [bb-mcp.host.bb :as host-bb]
             [bb-mcp.host.port :as hp]
             [bb-mcp.tools.nrepl :as nrepl]
@@ -96,6 +97,34 @@
       (is (= [1] @asked))
       (is (zero? @unix)))))
 
+(defn- stderr-of
+  "What `f` printed on stderr."
+  [f]
+  (let [w (java.io.StringWriter.)]
+    (binding [*err* w] (f))
+    (str w)))
+
+(deftest an-unreachable-socket-is-reported-once-and-named-in-the-failure
+  (let [path (temp-socket-path)
+        result (atom nil)
+        call #(reset! result
+                      (nrepl/eval-code {:port 7910 :code "1" :timeout-ms 2000
+                                        :socket path
+                                        :open-fn (recording-tcp (atom []))
+                                        :open-unix-fn (fn [_] (throw (ex-info "nothing listens" {})))}))
+        first-said (stderr-of call)
+        then-said (stderr-of call)]
+    (testing "the fallback is said on stderr, with the socket, the reason and the port"
+      (is (str/includes? first-said path))
+      (is (str/includes? first-said "nothing listens"))
+      (is (str/includes? first-said "TCP port 7910")))
+    (testing "once per socket, not once per call"
+      (is (= "" then-said)))
+    (testing "a TCP failure after the fallback names the socket too"
+      (is (:connect-failed? @result))
+      (is (str/includes? (:result @result) "Connection refused"))
+      (is (str/includes? (:result @result) path)))))
+
 (deftest a-unix-read-honours-the-timeout
   (let [path (temp-socket-path)
         server (doto (ServerSocketChannel/open StandardProtocolFamily/UNIX)
@@ -107,6 +136,8 @@
                                 :open-fn (fn [_] (throw (ex-info "no tcp" {})))
                                 :open-unix-fn host-bb/open-unix})]
         (is (:error? r))
+        (is (str/includes? (:result r) path)
+            "a failure after the request was sent names the socket it was sent on")
         (is (< (- (System/currentTimeMillis) t0) 5000) "a silent server does not hang the call"))
       (finally
         (.close server)

@@ -76,6 +76,9 @@
                            :description (:description t)
                            :schema (:inputSchema t)
                            :deprecated (boolean (:deprecated t))
+                           :title (:title t)
+                           :annotations (:annotations t)
+                           :output-schema (:outputSchema t)
                            :core-schema (get core (:name t))})
                         ((requiring-resolve
                           'hive-mcp.tools.registry/get-advertised-tools))))))]
@@ -203,7 +206,7 @@
 
    Under BB_MCP_TOOL_SCHEMA=compact the advertised schema is first reduced to
    the tool's core parameters (compact/compact-tool); forwarding is unchanged."
-  [{:keys [name description schema deprecated core-schema]}]
+  [{:keys [name description schema deprecated core-schema title annotations output-schema]}]
   (let [base-schema (or schema {:type "object" :properties {} :required []})
         advertised  (cond-> {:name name :schema base-schema :description description}
                       (compact/compact? (System/getenv "BB_MCP_TOOL_SCHEMA"))
@@ -212,9 +215,15 @@
     (when (seq rename)
       (binding [*out* *err*]
         (println "[dynamic] sanitized property keys for" name "->" rename)))
-    (tool/forwarding-tool {:name name
-                           :description (:description advertised)
-                           :schema schema'}
+    ;; title, annotations and output-schema are carried only when hive-mcp
+    ;; declares them; proto/tool-definition sends each on the revisions that
+    ;; have the field.
+    (tool/forwarding-tool (cond-> {:name name
+                                   :description (:description advertised)
+                                   :schema schema'}
+                            title (assoc :title title)
+                            annotations (assoc :annotations annotations)
+                            output-schema (assoc :output-schema output-schema))
                           (make-forwarding-handler name rename)
                           deprecated)))
 
