@@ -1,64 +1,73 @@
 (ns bb-mcp.async
-  "Background execution for the tools this head serves ITSELF.
+  "Background execution for the tools this head serves itself.
 
-   A forwarded tool is queued by hive-mcp's own `wrap-handler-async` when the
-   caller passes async:true, and its result comes back in hive-mcp's
-   TOOLRESULT block. `bash` and `clojure_eval` never reach that chain, so a
-   long command held the agent loop for its whole run. This gives them the
-   same contract: an ack at once, the result on a later call.
-
-   State is one bounded buffer per bb-mcp process. Each Claude Code window
-   spawns its own bb-mcp, so the process IS the caller; no caller key is
-   needed. The buffer lives in memory only: a result not yet drained when
-   this process exits is lost, and the ack says so."
+   A process keeps a bounded, in-memory mailbox. A completed result goes to
+   the caller that submitted the task, including when several Codex threads
+   share the bridge. Forwarded tools keep hive-mcp's own async delivery."
   (:require [clojure.string :as str]))
 
 (def ^:private max-buffered
-  "Finished results held for delivery. Past this the OLDEST is dropped, so a
-   caller that never makes another call cannot grow the buffer without bound."
+  "Process-wide limit on completed results waiting for their callers."
   100)
 
-(defonce ^:private results (atom []))
+(defn mailbox
+  "An empty mailbox for native tasks and their completed results."
+  []
+  (atom {:running {} :finished []}))
 
-(defonce ^:private running (atom #{}))
+(defonce ^:dynamic *mailbox* (mailbox))
 
-(defn- buffer! [entry]
-  (swap! results #(vec (take-last max-buffered (conj % entry)))))
+(defn delivery
+  "The TOOLRESULT data visible to `caller` in one mailbox snapshot.
+   Results retain completion order and the tool's original wire fields."
+  [caller {:keys [running finished]}]
+  (let [results (into [] (comp (filter #(= caller (:caller-id %)))
+                               (map #(dissoc % :caller-id))) finished)]
+    {:results results
+     :delivered (count results)
+     :running (count (filter #(= caller %) (vals running)))}))
+
+(defn- complete [state task-id entry]
+  (-> state
+      (update :running dissoc task-id)
+      (update :finished #(vec (take-last max-buffered (conj % entry))))))
 
 (defn submit!
   "Run `work` (a 0-arg fn returning {:result str :error? bool}) in the
-   background under a fresh task id. Returns the ack text for the caller."
-  [tool work]
-  (let [task-id (str "btask-" (random-uuid))]
-    (swap! running conj task-id)
+   background. The caller named here can receive its result once."
+  [caller tool work]
+  (let [mailbox *mailbox*
+        task-id (str "btask-" (random-uuid))]
+    (swap! mailbox assoc-in [:running task-id] caller)
     (future
       (let [{:keys [result error?]}
             (try (work)
                  (catch Throwable t
                    {:result (str "Error: " (.getName (class t)) ": " (ex-message t))
                     :error? true}))]
-        (buffer! {:task-id task-id :tool tool
-                  :status (if error? :error :completed)
-                  :result result})
-        (swap! running disj task-id)))
+        (swap! mailbox complete task-id
+               {:task-id task-id :tool tool :caller-id caller
+                :status (if error? :error :completed)
+                :result result})))
     (pr-str {:queued true :task-id task-id :tool tool :durable false})))
 
 (defn running-ids
   "Task ids started and not yet finished."
   []
-  @running)
+  (set (keys (:running @*mailbox*))))
 
 (defn drain!
-  "Finished results as a TOOLRESULT block beginning with a blank line, or \"\"
-   when none are waiting. Each result is delivered once."
-  []
-  (let [[taken _] (reset-vals! results [])]
-    (if (empty? taken)
+  "Claim this caller's finished results as a TOOLRESULT block, or return an
+   empty string if none are waiting. Concurrent drains share one claim."
+  [caller]
+  (let [[before _]
+        (swap-vals! *mailbox* update :finished
+                    #(into [] (remove (fn [entry] (= caller (:caller-id entry)))) %))
+        {:keys [results] :as envelope} (delivery caller before)]
+    (if (empty? results)
       ""
       (str "\n\n---TOOLRESULT---\n"
-           (pr-str {:results taken
-                    :delivered (count taken)
-                    :running (count @running)})
+           (pr-str envelope)
            "\n---/TOOLRESULT---"))))
 
 (def schema-property
