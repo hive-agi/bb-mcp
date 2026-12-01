@@ -5,7 +5,12 @@
  :deps {}
 
  :aliases
- {;; :build — tools.build entrypoint (clojure -T:build <task>). Canonical hive
+ {;; :cljw: the library deps of the ClojureWasm runtime. start-bb-mcp.sh runs
+  ;; `cljw -A:cljw -m bb-mcp.core`; cljw does not read bb.edn, so every library
+  ;; src/ requires must be listed here too. Keep the versions equal to bb.edn.
+  :cljw {:extra-deps {io.github.hive-agi/propolis {:mvn/version "0.1.3"}}}
+
+;; :build — tools.build entrypoint (clojure -T:build <task>). Canonical hive
   ;; build: jar / jar-aot / install / bump / verify-license / deploy.
   :build {:deps {io.github.hive-agi/hive-build {:mvn/version "0.3.3"}}
           :ns-default hive-build.api}}}

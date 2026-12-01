@@ -150,7 +150,10 @@ start_release_notice() {
 start_cljw() {
     export_session_id
     start_release_notice
-    exec "$1" -cp src -m bb-mcp.core
+    # -A:cljw, not -cp src: cljw ignores bb.edn, and -cp takes directories only,
+    # so library deps (propolis and its malli) reach it through the :cljw alias
+    # of deps.edn, whose :paths already names src.
+    exec "$1" -A:cljw -m bb-mcp.core
 }
 
 RUNTIME="${BB_MCP_RUNTIME:-cljw}"
