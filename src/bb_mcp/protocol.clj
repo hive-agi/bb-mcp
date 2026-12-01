@@ -9,12 +9,19 @@
             [propolis.mcp.revisions :as revisions]
             [propolis.mcp.results :as results]))
 
-;; MCP Protocol constants
-;; 2024-11-05 is MCP 1.0 release date - the standard protocol version.
-;; Claude Code client sends 2025-06-18 but should handle backwards compat.
-(def supported-revisions ["2024-11-05"])
+;; MCP protocol revisions
+(def supported-revisions
+  "The revisions this server answers, newest first: `revisions/negotiate`
+   gives a client the one it asked for when it is listed here, else the first.
+   All are handshake (legacy) revisions. 2025-03-26 is left out: it obliges a
+   server to accept JSON-RPC batches, which `read-message` does not read.
+   2026-07-28 is left out: it has no initialize handshake."
+  ["2025-11-25" "2025-06-18" "2024-11-05"])
+
 (def protocol-version
-  (revisions/negotiate supported-revisions :initialize "2024-11-05"))
+  "The revision of a session that named none: an initialize without a
+   protocolVersion, or a request that arrives before any initialize."
+  "2024-11-05")
 (def server-name "bb-mcp")
 (def server-version "0.1.0")
 
@@ -41,45 +48,54 @@
   {:tools {:listChanged false}
    :resources {:listChanged false}})
 
+;; Every builder below takes the session's agreed `revision` last; without it
+;; the result is shaped for `protocol-version`.
+
 (defn initialize-response
-  "The initialize result, negotiated using the only revision this server answers."
+  "The initialize result, answering `revision` as the agreed protocolVersion."
   ([id] (initialize-response id {}))
   ([id extra-capabilities] (initialize-response id extra-capabilities nil))
   ([id extra-capabilities instructions]
+   (initialize-response id extra-capabilities instructions protocol-version))
+  ([id extra-capabilities instructions revision]
    (json-rpc-response
     id
     (results/initialize-result
-     protocol-version
+     revision
      (merge-with merge base-capabilities extra-capabilities)
      {:name server-name :version server-version}
      instructions))))
 
 (defn tools-list-response
   "tools/list result. A spec with :always-load? true carries the client hint."
-  [id tools]
-  (json-rpc-response
-   id
-   (results/list-tools-result
-    protocol-version
-    (mapv (fn [{:keys [name description schema always-load?]}]
-            (cond-> {:name name :description description :inputSchema schema}
-              always-load? (assoc :_meta {"anthropic/alwaysLoad" true})))
-          tools))))
+  ([id tools] (tools-list-response id tools protocol-version))
+  ([id tools revision]
+   (json-rpc-response
+    id
+    (results/list-tools-result
+     revision
+     (mapv (fn [{:keys [name description schema always-load?]}]
+             (cond-> {:name name :description description :inputSchema schema}
+               always-load? (assoc :_meta {"anthropic/alwaysLoad" true})))
+           tools)))))
 
-(defn tool-call-response [id result is-error?]
-  (json-rpc-response
-   id
-   (results/call-tool-result protocol-version
-                             [{:type "text" :text (str result)}]
-                             {:error? is-error?})))
+(defn tool-call-response
+  ([id result is-error?] (tool-call-response id result is-error? protocol-version))
+  ([id result is-error? revision]
+   (json-rpc-response
+    id
+    (results/call-tool-result revision
+                              [{:type "text" :text (str result)}]
+                              {:error? is-error?}))))
 
 (defn resources-list-response [id resources]
   (json-rpc-response id {:resources resources}))
 
 (defn resources-read-response
   "MCP resources/read result, shaped by propolis' revision-aware builder."
-  [id content]
-  (json-rpc-response id (results/read-resource-result protocol-version [content])))
+  ([id content] (resources-read-response id content protocol-version))
+  ([id content revision]
+   (json-rpc-response id (results/read-resource-result revision [content]))))
 
 ;; Stdio communication
 (defn read-body

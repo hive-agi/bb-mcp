@@ -269,38 +269,67 @@
               #(piggyback/append (str %) (*drain-fn* name (inject-agent-context arguments)))))))
 
 (defn- call-tool
-  "Resolve, invoke, log, and build the tools/call response for `name`."
-  [id name arguments]
-  (let [t0 (System/currentTimeMillis)]
-    (if-let [t (find-tool name)]
-      (let [{:keys [result error?]} (guarded-invoke t name arguments)
-            result (piggyback/append (str result) (async/drain!))
-            response (proto/tool-call-response id result error?)]
-        (log-tool-call name arguments response (- (System/currentTimeMillis) t0))
-        response)
-      (proto/json-rpc-error id :jsonrpc/method-not-found (str "Unknown tool: " name)))))
+  "Resolve, invoke, log, and build the tools/call response for `name`, shaped
+   for `revision` (default: `proto/protocol-version`)."
+  ([id name arguments] (call-tool id name arguments proto/protocol-version))
+  ([id name arguments revision]
+   (let [t0 (System/currentTimeMillis)]
+     (if-let [t (find-tool name)]
+       (let [{:keys [result error?]} (guarded-invoke t name arguments)
+             result (piggyback/append (str result) (async/drain!))
+             response (proto/tool-call-response id result error? revision)]
+         (log-tool-call name arguments response (- (System/currentTimeMillis) t0))
+         response)
+       (proto/json-rpc-error id :jsonrpc/method-not-found (str "Unknown tool: " name))))))
+
+;; Protocol revision: agreed by initialize, carried through the session
+
+(defn- agreed-revision
+  "The revision an initialize request with `params` agrees: the one the client
+   asked for when this server answers it, else the server's newest; an error
+   value when none can be agreed. A request naming none is taken to ask for
+   `proto/protocol-version`."
+  [params]
+  (revisions/negotiate proto/supported-revisions :initialize
+                       (or (:protocolVersion params) proto/protocol-version)))
+
+(defn- next-revision
+  "The session revision after `msg`: the one an initialize agrees, else
+   `current`. A negotiation that fails leaves `current` in force."
+  [current msg]
+  (let [agreed (when (= "initialize" (:method msg))
+                 (agreed-revision (:params msg)))]
+    (if (or (nil? agreed) (errors/error? agreed)) current agreed)))
+
+(defn- session-revision
+  "The revision `msg`'s session agreed, or `proto/protocol-version` for a
+   message handled outside a session (a direct call, as tests make)."
+  [msg]
+  (or (:session/revision msg) proto/protocol-version))
 
 ;; Message handlers
 (defmulti handle-method :method)
 
 (defmethod handle-method "initialize"
   [{:keys [id params] :session/keys [capabilities]}]
-  (let [requested (or (:protocolVersion params) proto/protocol-version)
-        negotiated (revisions/negotiate proto/supported-revisions :initialize requested)]
+  (let [negotiated (agreed-revision params)]
     (if (errors/error? negotiated)
       (errors/->jsonrpc id negotiated)
       (proto/initialize-response id (or capabilities {})
-                                 (route-map/from-env (->> (get-tools) (remove tool/deprecated?) (map tool/tool-spec)))))))
+                                 (route-map/from-env (->> (get-tools) (remove tool/deprecated?) (map tool/tool-spec)))
+                                 negotiated))))
 
 (defmethod handle-method "initialized" [_]
   nil) ;; Notification, no response
 
-(defmethod handle-method "tools/list" [{:keys [id]}]
+(defmethod handle-method "tools/list" [{:keys [id] :as msg}]
   (proto/tools-list-response
-   id (always-load/marked (->> (get-tools) (remove tool/deprecated?) (map tool/tool-spec)))))
+   id
+   (always-load/marked (->> (get-tools) (remove tool/deprecated?) (map tool/tool-spec)))
+   (session-revision msg)))
 
-(defmethod handle-method "tools/call" [{:keys [id params]}]
-  (call-tool id (:name params) (:arguments params)))
+(defmethod handle-method "tools/call" [{:keys [id params] :as msg}]
+  (call-tool id (:name params) (:arguments params) (session-revision msg)))
 
 (defmethod handle-method "resources/list" [{:keys [id]}]
   (try
@@ -308,14 +337,15 @@
     (catch Exception e
       (proto/json-rpc-error id :jsonrpc/internal-error (str "Resource source unavailable: " (ex-message e))))))
 
-(defmethod handle-method "resources/read" [{:keys [id params]}]
-  (let [uri (:uri params)]
+(defmethod handle-method "resources/read" [{:keys [id params] :as msg}]
+  (let [uri (:uri params)
+        revision (session-revision msg)]
     (if-not (and (string? uri) (not (str/blank? uri)))
       (proto/json-rpc-error id :jsonrpc/invalid-params "Resource URI must be a non-blank string")
       (try
         (if-let [content (resources/read-resource resources/*source* uri)]
-          (proto/resources-read-response id content)
-          (errors/->jsonrpc id (assoc (results/resource-not-found proto/protocol-version uri)
+          (proto/resources-read-response id content revision)
+          (errors/->jsonrpc id (assoc (results/resource-not-found revision uri)
                                       :message (str "Resource not found: " uri))))
         (catch Exception e
           (proto/json-rpc-error id :jsonrpc/internal-error (str "Resource read failed: " (ex-message e))))))))
@@ -339,10 +369,13 @@
                    (caller-id (get-agent-id) instance-id)))
 
 (defn- in-session
-  "`msg` as the session with receptor `r` sees it: carrying the capabilities
-   the receptor adds, for the methods whose answer depends on the session."
-  [r msg]
-  (assoc msg :session/capabilities (receptor/capabilities r)))
+  "`msg` as the session with receptor `r` and agreed `revision` sees it:
+   carrying the capabilities the receptor adds and the protocol revision, for
+   the methods whose answer depends on the session."
+  [r revision msg]
+  (assoc msg
+         :session/capabilities (receptor/capabilities r)
+         :session/revision revision))
 
 (defn- open-session
   "The receptor for a new session opened by `init-request`. The previous
@@ -410,6 +443,12 @@
    `:workers 0`, or a runtime that cannot make threads, runs every call
    inline, as before.
 
+   The session's protocol revision is agreed by `initialize` (the one the
+   client asked for when `proto/supported-revisions` lists it, else the
+   newest listed) and rides on every later message as `:session/revision`,
+   so each result is shaped for it. Before any initialize it is
+   `proto/protocol-version`.
+
    The session's Receptor is chosen when `initialize` arrives (via
    `:select-receptor`, a fn of the initialize request; default: from that
    request and the environment) after disarming the one before, and armed on
@@ -429,11 +468,13 @@
    (let [t    (proto/serialized transport)
          p    (when (pos? workers) (inflight/pool workers))
          send #(proto/write-msg t %)]
-     (loop [r (receptor/null-receptor)]
+     (loop [r (receptor/null-receptor)
+            revision proto/protocol-version]
        (if-let [msg (proto/read-msg t)]
          (let [initialize? (= "initialize" (:method msg))
                r (if initialize? (open-session r select-receptor msg) r)
-               msg' (in-session r msg)]
+               revision (next-revision revision msg)
+               msg' (in-session r revision msg)]
            (cond
              (and p (concurrent-call? msg))
              (inflight/submit! p (:id msg)
@@ -448,7 +489,7 @@
              (when-let [response (answer-safely msg')]
                (send response)))
            (when-not initialize? (receptor/arm! r t))
-           (recur r))
+           (recur r revision))
          (do
            (when p
              (let [{:keys [abandoned]} (inflight/drain! p drain-ms)]
