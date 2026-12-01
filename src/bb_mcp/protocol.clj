@@ -168,13 +168,25 @@
   [id]
   (json-rpc-response id {}))
 
+(def subscription-acknowledged-method
+  "notifications/subscriptions/acknowledged")
+
+(defn tools-list-changed
+  "The notification that the tool list changed: bare for a handshake
+   session, or tied to the subscription `subscription-id` that asked for it
+   (2026-07-28)."
+  ([] {:jsonrpc "2.0" :method "notifications/tools/list_changed"})
+  ([subscription-id]
+   (assoc (tools-list-changed)
+          :params {:_meta {subscription-id-key subscription-id}})))
+
 (defn subscription-acknowledged
   "The notification that opens the subscription a subscriptions/listen
    request `id` asked for (2026-07-28). `granted` is the part of the
    requested filter this server will send."
   [id granted]
   {:jsonrpc "2.0"
-   :method "notifications/subscriptions/acknowledged"
+   :method subscription-acknowledged-method
    :params {:notifications granted
             :_meta {subscription-id-key id}}})
 

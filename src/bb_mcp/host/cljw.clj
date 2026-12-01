@@ -48,8 +48,13 @@
 
 (defn open-unix
   "Connect to the Unix domain socket {:path} over `cljw.net/connect-unix`.
-   => CljwChannel, the same channel type as TCP. `:timeout-ms` is ignored as
-   in `open`. Throws when this cljw has no connect-unix or nothing listens."
+   => CljwChannel, the same channel type as TCP. `:timeout-ms` and
+   `:connect-timeout-ms` are ignored as in `open`: cljw.net has no connect
+   deadline. So the caller's bound on the socket connect
+   (`bb-mcp.tools.nrepl/unix-connect-ms`) holds on the babashka adapter
+   only. A missing or refused socket still throws at once here; only a
+   listener whose backlog is full can make this connect wait. Throws when
+   this cljw has no connect-unix or nothing listens."
   [{:keys [path]}]
   (if connect-unix-fn
     (->CljwChannel (connect-unix-fn path))

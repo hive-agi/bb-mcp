@@ -403,6 +403,17 @@
                                         :_meta {:threadId thread-a}
                                         :_caller_id "coordinator:forged"}}))))
 
+;; the tool-call log is named for a user on every runtime
+
+(deftest log-user-is-the-first-name-a-runtime-gives
+  (is (= "ana" (core/log-user ["ana" "other" "third"])))
+  (testing "a runtime whose user.name is blank falls through to the environment"
+    (is (= "ana" (core/log-user ["" "ana" nil])))
+    (is (= "ana" (core/log-user [nil "   " "ana"]))))
+  (testing "no name at all is still a name, never an empty one"
+    (is (= "unknown" (core/log-user [nil "" "  "])))
+    (is (= "unknown" (core/log-user [])))))
+
 ;; ping: part of every handshake revision
 
 (deftest ping-is-answered-with-an-empty-result

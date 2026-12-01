@@ -112,8 +112,24 @@
    and that wait must not eat the whole eval timeout."
   2000)
 
+(defonce ^:private warned-sockets (atom #{}))
+
+(defn- warn-socket-fallback!
+  "Print one stderr line, once per process and socket path, saying that the
+   Unix socket `socket` did not connect (`why`) and TCP `port` is used
+   instead. Without it a socket someone set and mistyped looks exactly like
+   a working one, only slower."
+  [socket why port]
+  (when-not (contains? @warned-sockets socket)
+    (swap! warned-sockets conj socket)
+    (binding [*out* *err*]
+      (println (str "bb-mcp: warning: the nREPL Unix socket " socket
+                    " did not connect (" why "); using TCP port " port
+                    " instead. Said once per socket.")))))
+
 (defn- open-channel
-  "Open the channel for one eval.
+  "Open the channel for one eval: {:ch channel}, with :socket (its path)
+   when the channel is the Unix socket rather than TCP.
 
    Without `socket`: TCP through `open-fn` with `timeout-ms`, exactly as
    before sockets existed.
@@ -130,31 +146,40 @@
      TCP retry: retrying would evaluate the code twice."
   [{:keys [host port socket open-fn open-unix-fn timeout-ms]}]
   (if-not socket
-    (open-fn {:host host :port port :timeout-ms timeout-ms})
+    {:ch (open-fn {:host host :port port :timeout-ms timeout-ms})}
     (let [t0 (now-ms)
           bounded? (pos? timeout-ms)
           connect-ms (if bounded?
                        (max 1 (min unix-connect-ms (quot timeout-ms 2)))
-                       unix-connect-ms)]
-      (or (try (open-unix-fn {:path socket :timeout-ms timeout-ms
-                              :connect-timeout-ms connect-ms})
-               (catch Exception _ nil))
-          (let [left (if bounded? (- timeout-ms (- (now-ms) t0)) timeout-ms)]
-            (if (or (not bounded?) (pos? left))
-              (open-fn {:host host :port port :timeout-ms left})
-              (throw (ex-info (str "the Unix socket " socket " did not connect and its connect"
-                                   " used the whole " timeout-ms " ms timeout")
-                              {:socket socket :timeout-ms timeout-ms}))))))))
+                       unix-connect-ms)
+          dialled (try {:ch (open-unix-fn {:path socket :timeout-ms timeout-ms
+                                           :connect-timeout-ms connect-ms})}
+                       (catch Exception e {:why (or (ex-message e) (str e))}))]
+      (if (:ch dialled)
+        {:ch (:ch dialled) :socket socket}
+        (let [left (if bounded? (- timeout-ms (- (now-ms) t0)) timeout-ms)]
+          (warn-socket-fallback! socket (:why dialled) port)
+          (if (or (not bounded?) (pos? left))
+            (try
+              {:ch (open-fn {:host host :port port :timeout-ms left})}
+              (catch Exception e
+                (throw (ex-info (str (ex-message e) " (TCP port " port
+                                     ", tried after the Unix socket " socket
+                                     " did not connect)")
+                                {:socket socket :port port} e))))
+            (throw (ex-info (str "the Unix socket " socket " did not connect and its connect"
+                                 " used the whole " timeout-ms " ms timeout")
+                            {:socket socket :timeout-ms timeout-ms}))))))))
 
 (defrecord BencodeNReplClient [host port open-fn socket open-unix-fn]
   NReplClient
   (eval-code* [_ code {:keys [timeout-ms]}]
-    (let [opened (try {:ch (open-channel {:host (or host "localhost")
-                                          :port port
-                                          :socket socket
-                                          :open-fn open-fn
-                                          :open-unix-fn open-unix-fn
-                                          :timeout-ms (or timeout-ms 600000)})}
+    (let [opened (try (open-channel {:host (or host "localhost")
+                                     :port port
+                                     :socket socket
+                                     :open-fn open-fn
+                                     :open-unix-fn open-unix-fn
+                                     :timeout-ms (or timeout-ms 600000)})
                       (catch Exception e {:failure e}))]
       (if-let [e (:failure opened)]
         {:result (str "nREPL connection failed: " (ex-message e))
@@ -165,7 +190,12 @@
             (hp/write-bytes! ch (bencode/encode {:op "eval" :code code}))
             (messages->result (read-messages! ch))
             (catch Exception e
-              {:result (str "nREPL connection failed: " (ex-message e))
+              ;; The request was sent, so this is the call's answer: no TCP
+              ;; retry. Name the socket, or the failure reads as a TCP one.
+              {:result (str "nREPL connection failed: " (ex-message e)
+                            (when-let [s (:socket opened)]
+                              (str " (on the Unix socket " s
+                                   ", after the request was sent; not retried over TCP)")))
                :error? true})
             (finally
               (try (hp/close! ch) (catch Exception _ nil)))))))))

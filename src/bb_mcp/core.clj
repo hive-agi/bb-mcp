@@ -7,6 +7,7 @@
             [bb-mcp.tools.hive :as hive]
             [clojure.string :as str]
             [bb-mcp.tool :as tool]
+            [bb-mcp.tool-sources :as tool-sources]
             [bb-mcp.host.port :as hp]
             [bb-mcp.guard :as guard]
             [bb-mcp.piggyback :as piggyback]
@@ -22,7 +23,21 @@
             [propolis.mcp.results :as results]))
 
 ;; Tool call logging — tail -f /tmp/bb-mcp.log to see MCP traffic
-(def ^:private log-file (str "/tmp/bb-mcp-" (System/getProperty "user.name") ".log"))
+(defn log-user
+  "The user the tool-call log is named for: the first non-blank of
+   `candidates` (in production the user.name property, then USER, then
+   LOGNAME), else \"unknown\". Pure. The property alone is not enough: the
+   ClojureWasm runtime answers it blank, which named the log
+   /tmp/bb-mcp-.log and made every user on a host share one file."
+  [candidates]
+  (or (first (remove str/blank? candidates)) "unknown"))
+
+(def ^:private log-file
+  (str "/tmp/bb-mcp-"
+       (log-user [(System/getProperty "user.name")
+                  (System/getenv "USER")
+                  (System/getenv "LOGNAME")])
+       ".log"))
 
 (def ^:private log-lock
   "Calls answer from concurrent workers; one entry is appended at a time."
@@ -227,14 +242,36 @@
    place they can be judged."
   (into #{} (map tool/tool-name) native-tools))
 
-(def ^:private tool-sources
-  "Ordered tool providers; each a zero-arg fn returning a seq of Tool."
+(def ^:private built-in-sources
+  "The tool providers every head has, in order; each a zero-arg fn returning
+   a seq of Tool. Extensions add theirs through `bb-mcp.tool-sources`."
   [(constantly native-tools) hive/get-tools])
 
 (defn get-tools
-  "All registered tools from every source, in order."
-  ([] (get-tools tool-sources))
-  ([sources] (mapcat #(%) sources)))
+  "All tools from every source, in order: the built-in sources, then the
+   ones registered with `bb-mcp.tool-sources`. A name is served once, by the
+   first source that has it, so a registered source can add a tool but never
+   replace a built-in one."
+  ([] (get-tools (into built-in-sources (tool-sources/sources))))
+  ([sources]
+   (first
+    (reduce (fn [[tools seen :as acc] t]
+              (let [n (tool/tool-name t)]
+                (if (contains? seen n)
+                  acc
+                  [(conj tools t) (conj seen n)])))
+            [[] #{}]
+            (mapcat #(%) sources)))))
+
+(defn- judged-here?
+  "True when this head must judge, queue and piggyback a call to `name`
+   itself: a native tool, or one from a source registered as :guarded?.
+   Neither reaches hive-mcp's dispatch gate."
+  [name]
+  (or (contains? native-tool-names name)
+      (and (not (some #(= name (tool/tool-name %)) (mapcat #(%) built-in-sources)))
+           (boolean (some #(= name (tool/tool-name %))
+                          (mapcat #(%) (tool-sources/guarded-sources)))))))
 
 (defn find-tool [name]
   (first (filter #(= name (tool/tool-name %)) (get-tools))))
@@ -317,7 +354,7 @@
 
    Blocks are appended on every outcome, a refusal included, as hive-mcp does."
   [t name arguments & [session-token]]
-  (if-not (contains? native-tool-names name)
+  (if-not (judged-here? name)
     (invoke-safely t arguments session-token)
     (let [background? (async/requested? arguments)
           arguments   (async/strip arguments)
@@ -373,6 +410,16 @@
   [msg]
   (or (:session/revision msg) proto/protocol-version))
 
+(defn- session-capabilities
+  "What a session advertises beyond `proto/base-capabilities`: what its
+   receptor adds (`capabilities`), and tools.listChanged once an extension
+   has registered a tool source, since that list can change while the
+   session runs. With none registered the list is fixed and nothing is
+   added."
+  [capabilities]
+  (cond-> (or capabilities {})
+    (tool-sources/registered?) (assoc-in [:tools :listChanged] true)))
+
 ;; Message handlers
 (defmulti handle-method :method)
 
@@ -381,7 +428,7 @@
   (let [negotiated (agreed-revision params)]
     (if (errors/error? negotiated)
       (errors/->jsonrpc id negotiated)
-      (proto/initialize-response id (or capabilities {})
+      (proto/initialize-response id (session-capabilities capabilities)
                                  (route-map/from-env (->> (get-tools) (remove tool/deprecated?) (map tool/tool-spec)))
                                  negotiated))))
 
@@ -408,18 +455,30 @@
   [{:keys [id] :session/keys [capabilities]}]
   ;; 2026-07-28's stand-in for initialize: the same capabilities and the same
   ;; tool route map, with the revisions this server answers.
-  (proto/discover-response id (or capabilities {})
+  (proto/discover-response id (session-capabilities capabilities)
                            (route-map/from-env (->> (get-tools) (remove tool/deprecated?) (map tool/tool-spec)))))
 
-(defmethod handle-method "subscriptions/listen" [{:keys [id]}]
-  ;; 2026-07-28 delivers list_changed and resource updates on a subscription
-  ;; a client opens with this request. This server's lists do not change
-  ;; (`proto/base-capabilities`), so whatever was asked for, nothing is
-  ;; granted: the acknowledgement names an empty set and the subscription
-  ;; stays open, silent, until input ends. Its result is only ever sent when
+(defn- granted-subscription
+  "The part of a subscriptions/listen filter `requested` this server will
+   send: toolsListChanged, and only when it was asked for and an extension
+   has registered a tool source (else the tool list is fixed). Prompts and
+   resources never change here, so they are never granted. Pure but for the
+   registry read."
+  [requested]
+  (if (and (tool-sources/registered?)
+           (true? (proto/meta-value requested "toolsListChanged")))
+    {:toolsListChanged true}
+    {}))
+
+(defmethod handle-method "subscriptions/listen" [{:keys [id params]}]
+  ;; 2026-07-28 delivers list_changed on a subscription a client opens with
+  ;; this request. The acknowledgement names what is granted (see
+  ;; `granted-subscription`; often nothing) and the subscription stays open
+  ;; until input ends: `run-server` records it from the acknowledgement it
+  ;; sent and writes later changes to it. Its result is only ever sent when
   ;; a server closes a subscription, which this one never does.
   (when (some? id)
-    (proto/subscription-acknowledged id {})))
+    (proto/subscription-acknowledged id (granted-subscription (:notifications params)))))
 
 (defmethod handle-method "resources/list" [{:keys [id] :as msg}]
   (try
@@ -492,7 +551,19 @@
 (defn- env-receptor
   "The receptor for the session `init-request` opens, from that request and
    this process's environment and caller id (channels are opt-in: see
-   receptor/select)."
+   receptor/select).
+
+   The caller id here is the PROCESS's, never a client thread's (see
+   `call-session-token`), and that is deliberate. A receptor belongs to a
+   session, opened once by initialize, and writes channel events to its one
+   transport; a channel event has no field naming a thread, so one receptor
+   cannot deliver to several threads behind one process, and a thread id is
+   not known at initialize anyway. The clients that stamp threads (Codex)
+   do not declare channels, and the one that declares channels (Claude Code)
+   is one session per process and never uses the stamp. A client that did
+   both would get channel events for lings parented to the process id only;
+   lings its threads spawn still reach it through piggyback blocks, which
+   are keyed per call."
   [init-request]
   (receptor/select (into {} (System/getenv)) init-request
                    (caller-id (get-agent-id) instance-id)))
@@ -572,6 +643,41 @@
   (when (= "notifications/cancelled" (:method msg))
     (get-in msg [:params :requestId])))
 
+;; Who hears that the tool list changed
+
+(def ^:private nobody-listening
+  "A connection no client has yet asked to be told on."
+  {:handshake? false :subscriptions #{}})
+
+(defn- listening-after
+  "Who hears a tool-list change once `response` has been sent, given who
+   did (`listening`). Pure. Read from what was SENT, so a client is told
+   only what it was promised:
+   - an initialize result advertising tools.listChanged makes the handshake
+     session a listener (a later one without it stops that);
+   - a subscription acknowledgement granting toolsListChanged adds that
+     subscription (2026-07-28)."
+  [listening response]
+  (cond
+    (some? (get-in response [:result :protocolVersion]))
+    (assoc listening :handshake?
+           (true? (get-in response [:result :capabilities :tools :listChanged])))
+
+    (and (= proto/subscription-acknowledged-method (:method response))
+         (true? (get-in response [:params :notifications :toolsListChanged])))
+    (update listening :subscriptions conj
+            (get-in response [:params :_meta proto/subscription-id-key]))
+
+    :else listening))
+
+(defn- list-changed-notifications
+  "The notifications a tool-list change sends to `listening`: one bare for
+   the handshake session, one per granted subscription. Pure."
+  [{:keys [handshake? subscriptions]}]
+  (into (if handshake? [(proto/tools-list-changed)] [])
+        (map proto/tools-list-changed)
+        (sort subscriptions)))
+
 (defn run-server
   "Read, dispatch, and write MCP messages over `transport` until input ends.
 
@@ -595,6 +701,11 @@
    (see `handle-request`), so one connection serves both eras. A JSON-RPC
    batch (2025-03-26) is answered inline as one batch (see `batch-answer`).
 
+   When a tool source is registered or removed, or says its list changed
+   (`bb-mcp.tool-sources`), the client is told, where it was promised: the
+   handshake session that was advertised tools.listChanged, and each
+   2026-07-28 subscription granted toolsListChanged (`listening-after`).
+
    The session's Receptor is chosen when `initialize` arrives (via
    `:select-receptor`, a fn of the initialize request; default: from that
    request and the environment) after disarming the one before, and armed on
@@ -613,7 +724,11 @@
                     drain-ms default-drain-ms}}]
    (let [t    (proto/serialized transport)
          p    (when (pos? workers) (inflight/pool workers))
-         send #(proto/write-msg t %)]
+         send #(proto/write-msg t %)
+         listening (atom nobody-listening)
+         listener (tool-sources/on-change!
+                   (Object.)
+                   #(run! send (list-changed-notifications @listening)))]
      (loop [r (receptor/null-receptor)
             revision proto/protocol-version]
        (if-let [msg (proto/read-msg t)]
@@ -637,10 +752,12 @@
 
              :else
              (when-let [response (answer-safely msg')]
-               (send response)))
+               (send response)
+               (swap! listening listening-after response)))
            (when-not initialize? (receptor/arm! r t))
            (recur r revision))
          (do
+           (tool-sources/off-change! listener)
            (when p
              (let [{:keys [abandoned]} (inflight/drain! p drain-ms)]
                (when (seq abandoned)
@@ -707,6 +824,11 @@
   (warn-where-bash-runs!)
   (start-release-notice!)
   (hive/init!)
+  ;; Extensions register their tool sources before the first message is
+  ;; read, so initialize already advertises what they add.
+  (tool-sources/load-extensions!
+   (System/getenv "BB_MCP_EXTENSIONS")
+   #(binding [*out* *err*] (println (str "bb-mcp: " %))))
   (run-server)
   ;; Input has ended and the in-flight calls were drained (or abandoned).
   ;; Exit explicitly: an abandoned worker or a tool's own thread must not
