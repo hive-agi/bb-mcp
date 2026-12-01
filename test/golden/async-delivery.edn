@@ -1,0 +1,13 @@
+{:empty
+ {:input [[] []]
+  :report {:results [] :delivered 0 :running 0}}
+ :interleaved
+ {:input [["coordinator:aaaa0001" "coordinator:bbbb0002" "coordinator:aaaa0001"]
+          ["coordinator:bbbb0002" "coordinator:aaaa0001" "coordinator:bbbb0002"]]
+  :report {:results [{:task-id "task-0" :tool "bash" :status :completed :result "result-0"}
+                     {:task-id "task-2" :tool "bash" :status :completed :result "result-2"}]
+           :delivered 2
+           :running 1}}
+ :other-caller
+ {:input [["coordinator:bbbb0002"] ["coordinator:bbbb0002"]]
+  :report {:results [] :delivered 0 :running 0}}}

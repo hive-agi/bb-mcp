@@ -4,12 +4,28 @@
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [clojure.string :as str]
             [clojure.edn :as edn]
+            [clojure.test.check.generators :as gen]
+            [hive-test.trifecta :refer [deftrifecta]]
             [bb-mcp.async :as async]
             [bb-mcp.core :as core]
             [bb-mcp.guard :as guard]
             [bb-mcp.tool :as tool]))
 
-(use-fixtures :each (fn [t] (async/drain!) (t) (async/drain!)))
+(use-fixtures :each
+  (fn [test-fn]
+    (binding [async/*mailbox* (async/mailbox)]
+      (test-fn))))
+
+(def ^:private caller-a "coordinator:aaaa0001")
+(def ^:private caller-b "coordinator:bbbb0002")
+
+(defn- await-idle [ms]
+  (let [deadline (+ (System/currentTimeMillis) ms)]
+    (loop []
+      (cond
+        (empty? (async/running-ids)) true
+        (>= (System/currentTimeMillis) deadline) false
+        :else (do (Thread/yield) (recur))))))
 
 (defn- await-drain
   "Drain until a result arrives or the bound passes; a condition wait, not a
@@ -17,19 +33,79 @@
   [ms]
   (let [deadline (+ (System/currentTimeMillis) ms)]
     (loop []
-      (let [block (async/drain!)]
+      (let [block (async/drain! caller-a)]
         (if (or (seq block) (> (System/currentTimeMillis) deadline))
           block
           (do (Thread/yield) (recur)))))))
 
 (defn- block-results [block]
-  (-> block
+  (some-> block
       (str/split #"---TOOLRESULT---\n")
       second
       (str/split #"\n---/TOOLRESULT---")
       first
       edn/read-string
       :results))
+
+
+(defn- delivery-scenario [project [finished running :as input]]
+  (let [entries (mapv (fn [id caller]
+                        {:task-id (str "task-" id) :caller-id caller :tool "bash"
+                         :status :completed :result (str "result-" id)})
+                      (range) finished)
+        running (into {} (map-indexed vector running))]
+    {:input input
+     :report (project caller-a {:finished entries :running running})}))
+
+(defn- project-delivery [input]
+  (delivery-scenario async/delivery input))
+
+(defn- matches-delivery-contract?
+  [{[finished running] :input
+    {:keys [results delivered] active :running} :report}]
+  (let [task-ids (keep-indexed #(when (= caller-a %2) (str "task-" %1)) finished)]
+    (and (= task-ids (map :task-id results))
+         (= delivered (count task-ids))
+         (= active (get (frequencies running) caller-a 0))
+         (every? #(= #{:task-id :tool :status :result} (set (keys %))) results))))
+
+(deftrifecta caller-delivery
+  #'project-delivery
+  {:golden-path "test/golden/async-delivery.edn"
+   :cases {:empty [[] []]
+           :interleaved [[caller-a caller-b caller-a] [caller-b caller-a caller-b]]
+           :other-caller [[caller-b] [caller-b]]}
+   :gen (let [owners (gen/vector (gen/elements [caller-a caller-b]) 0 12)]
+          (gen/tuple owners owners))
+   :pred matches-delivery-contract?
+   :mutations [["drain-all-owners"
+                (partial delivery-scenario
+                         (fn [caller state]
+                           (async/delivery caller
+                                           (update state :finished
+                                                   #(mapv (fn [entry] (assoc entry :caller-id caller)) %)))))]
+               ["count-all-running"
+                (partial delivery-scenario
+                         (fn [caller state]
+                           (assoc (async/delivery caller state) :running (count (:running state)))))]
+               ["reverse-completion-order"
+                (partial delivery-scenario
+                         (fn [caller state]
+                           (async/delivery caller (update state :finished rseq))))]]})
+
+(deftest completed-tasks-stay-with-their-callers
+  (async/submit! caller-a "bash" (fn [] {:result "A" :error? false}))
+  (async/submit! caller-b "bash" (fn [] {:result "B" :error? false}))
+  (is (await-idle 5000))
+  (let [drains [(future (async/drain! caller-a))
+                (future (async/drain! caller-a))]
+        claimed (mapv #(deref % 5000 nil) drains)
+        blocks (filter seq claimed)]
+    (is (every? string? claimed))
+    (is (= 1 (count blocks)))
+    (is (= ["A"] (mapv :result (mapcat block-results blocks)))))
+  (is (= ["B"] (mapv :result (block-results (async/drain! caller-b)))))
+  (is (= "" (async/drain! caller-b))))
 
 (deftest requested?-reads-the-flag
   (is (true? (async/requested? {:async true})))
@@ -47,19 +123,19 @@
 (deftest submit-acks-at-once-and-delivers-once
   (let [release (promise)
         t0      (System/currentTimeMillis)
-        ack     (async/submit! "bash" (fn [] (deref release 5000 nil)
+        ack     (async/submit! caller-a "bash" (fn [] (deref release 5000 nil)
                                         {:result "done" :error? false}))]
     (is (< (- (System/currentTimeMillis) t0) 1000) "the ack does not wait for the work")
     (is (:queued (edn/read-string ack)))
-    (is (= "" (async/drain!)) "nothing to deliver while the work runs")
+    (is (= "" (async/drain! caller-a)) "nothing to deliver while the work runs")
     (deliver release true)
     (let [[r] (block-results (await-drain 5000))]
       (is (= "done" (:result r)))
       (is (= :completed (:status r))))
-    (is (= "" (async/drain!)) "a result is delivered once")))
+    (is (= "" (async/drain! caller-a)) "a result is delivered once")))
 
 (deftest a-throwing-task-still-reports
-  (async/submit! "bash" (fn [] (throw (Error. "died"))))
+  (async/submit! caller-a "bash" (fn [] (throw (Error. "died"))))
   (let [[r] (block-results (await-drain 5000))]
     (is (= :error (:status r)))
     (is (str/includes? (:result r) "died"))))
@@ -81,7 +157,10 @@
           (is (< (- (System/currentTimeMillis) t0) 2000) "the loop is released at once")
           (is (str/includes? text ":queued true"))
           (deliver release true)
-          (let [[r] (block-results (await-drain 5000))]
+          (is (await-idle 5000))
+          (let [reply (core/handle-method {:method "tools/call" :id 2
+                                           :params {:name "slow" :arguments {}}})
+                [r] (block-results (get-in reply [:result :content 0 :text]))]
             (is (= "slow-done" (:result r)))))))))
 
 (deftest the-next-call-carries-the-result
@@ -98,9 +177,7 @@
           (is (not (str/includes? ack "slow-done")) "held on `release`, so not in the ack"))
         (deliver release true)
         ;; wait on the task finishing, not on a clock
-        (let [deadline (+ (System/currentTimeMillis) 5000)]
-          (while (and (seq (async/running-ids)) (< (System/currentTimeMillis) deadline))
-            (Thread/yield)))
+        (is (await-idle 5000))
         (let [text (get-in (core/handle-method {:method "tools/call" :id 2
                                                 :params {:name "fast" :arguments {}}})
                            [:result :content 0 :text])]
@@ -151,9 +228,7 @@
           ;; `release` fires inside the tool, before the task buffers its
           ;; result; wait for the task to finish so the fixture's drain takes
           ;; it and it cannot leak into the next test's block.
-          (let [deadline (+ (System/currentTimeMillis) 5000)]
-            (while (and (seq (async/running-ids)) (< (System/currentTimeMillis) deadline))
-              (Thread/yield)))
+          (is (await-idle 5000))
           (is (true? (:async @seen-guard)))
           (is (= 960000 (:timeout_ms @seen-guard)))
           (is (not (contains? @seen-tool :async))))))))

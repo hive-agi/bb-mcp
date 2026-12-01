@@ -332,10 +332,12 @@
    in-band and never started; it judges the call as made, `async: true` put
    back (the tool never sees it). An allowed call returns its ack at once."
   [t name arguments & [session-token]]
-  (let [decision (guard/decide name (inject-agent-context (assoc arguments :async true) session-token))]
+  (let [context (inject-agent-context (assoc arguments :async true) session-token)
+        decision (guard/decide name context)]
     (if (guard/denied? decision)
       {:result (guard/refusal-text name decision) :error? true}
-      {:result (cond-> (async/submit! name #(invoke-safely t arguments session-token))
+      {:result (cond-> (async/submit! (:_caller_id context) name
+                                     #(invoke-safely t arguments session-token))
                  (guard/warned? decision) (str "\n\n" (guard/warning-text decision)))
        :error? false})))
 
@@ -375,13 +377,13 @@
   ([id name arguments {:keys [revision session-token]
                        :or {revision proto/protocol-version
                             session-token instance-id}}]
-   (let [t0 (System/currentTimeMillis)]
+   (let [t0 (System/currentTimeMillis)
+         caller (caller-id (get-agent-id) session-token)]
      (if-let [t (find-tool name)]
        (let [{:keys [result error? structured]} (guarded-invoke t name arguments session-token)
-             result (piggyback/append (str result) (async/drain!))
+             result (piggyback/append (str result) (async/drain! caller))
              response (proto/tool-call-response id result error? revision structured)]
-         (log-tool-call name arguments response (- (System/currentTimeMillis) t0)
-                        (caller-id (get-agent-id) session-token))
+         (log-tool-call name arguments response (- (System/currentTimeMillis) t0) caller)
          response)
        (proto/json-rpc-error id :jsonrpc/method-not-found (str "Unknown tool: " name))))))
 
