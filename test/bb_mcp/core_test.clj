@@ -345,24 +345,38 @@
     (is (false? (core/thread-stamp-applies? nil "deadbeef")))
     (is (true? (core/thread-stamp-applies? nil nil)))))
 
-(defn- caller-seen
-  "The `_caller_id` a tool receives for one tools/call whose params carry
-   `extra`, driven through run-server. `stamp?` is whether a thread stamp may
-   stand in for the process token."
-  [stamp? extra]
-  (let [seen  (atom nil)
-        probe (tool/native-tool {:name "probe"}
-                                (fn [args] (reset! seen args) {:result "ok" :error? false}))]
+(defn- callers-seen
+  "Caller IDs returned by a probe tool for requests on one MCP connection,
+   in request order."
+  [stamp? calls]
+  (let [probe (tool/native-tool {:name "probe"}
+                                (fn [args] {:result (:_caller_id args) :error? false}))
+        requests (map-indexed
+                  (fn [index extra]
+                    {:jsonrpc "2.0" :id (inc index) :method "tools/call"
+                     :params (merge {:name "probe" :arguments {}} extra)})
+                  calls)]
     (with-redefs [core/get-tools (constantly [probe])
                   core/getenv (constantly nil)
                   core/thread-stamp? stamp?]
-      (run-messages [{:jsonrpc "2.0" :id 1 :method "tools/call"
-                      :params (merge {:name "probe" :arguments {}} extra)}]))
-    (:_caller_id @seen)))
+      (->> (run-messages (into [{:jsonrpc "2.0" :id 0 :method "initialize"}
+                               {:jsonrpc "2.0" :method "notifications/initialized"}]
+                              requests))
+           (remove #(= 0 (:id %)))
+           (sort-by :id)
+           (mapv #(get-in % [:result :content 0 :text]))))))
+
+(defn- caller-seen [stamp? extra]
+  (first (callers-seen stamp? [extra])))
 
 (deftest two-threads-behind-one-process-are-two-callers
-  (is (= "coordinator:aaaa0001" (caller-seen true {:_meta {:threadId thread-a}})))
-  (is (= "coordinator:bbbb0002" (caller-seen true {:_meta {:threadId thread-b}}))))
+  (let [a {:_meta {:threadId thread-a}}
+        b {:_meta {:threadId thread-b}}
+        process-caller (caller-seen true {})]
+    (is (str/starts-with? process-caller "coordinator:"))
+    (is (= ["coordinator:aaaa0001" "coordinator:bbbb0002" process-caller
+            "coordinator:aaaa0001"]
+           (callers-seen true [a b {} a])))))
 
 (deftest a-call-without-a-usable-stamp-is-made-as-the-process
   (let [own (caller-seen true {})]
