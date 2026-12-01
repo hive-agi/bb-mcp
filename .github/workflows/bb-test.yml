@@ -29,3 +29,27 @@ jobs:
 
       - name: Run tests
         run: bb test
+
+  # cljw is the default runtime of start-bb-mcp.sh. The suites run on it too,
+  # one process each, so a suite cljw cannot load is named and fails the job.
+  cljw:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CLJW_VERSION: 1.15.8
+      CLJW_SHA256: 22301d2c93eceb0ddf0d5bda7e84e268b19d58ee142ef8b9fb3afebd00584104
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install cljw
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/cljw.tar.gz \
+            "https://github.com/BuddhiLW/ClojureWasm/releases/download/v${CLJW_VERSION}/cljw-linux-x86_64.tar.gz"
+          echo "${CLJW_SHA256}  /tmp/cljw.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/cljw.tar.gz -C /usr/local/bin
+          cljw --version
+
+      - name: Run tests on cljw
+        run: bash scripts/test-cljw.sh

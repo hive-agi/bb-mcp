@@ -17,6 +17,21 @@ bb-mcp is a lightweight MCP server written in Babashka (Clojure) that bridges Cl
 | `src/bb_mcp/protocol.clj` | JSON-RPC protocol (stdio communication), MCP revisions served, result builders |
 | `src/bb_mcp/tool_sources.clj` | Public seam: extensions register tool sources (`BB_MCP_EXTENSIONS`) |
 
+| `scripts/version.sh` | Resolves the release a checkout runs (`BB_MCP_VERSION`, sent as `serverInfo.version`) |
+
+### Tests on both runtimes
+| File | Purpose |
+|------|---------|
+| `src/bb_mcp/suites.clj` | The suite names: portable ones and host ones. Add a new suite here |
+| `src/bb_mcp/test_runner.clj` | `bb test`: every suite on babashka |
+| `src/bb_mcp/cljw_suite.clj`, `scripts/test-cljw.sh` | `bb test:cljw`: the suites on cljw, one process each |
+| `scripts/live-modern-check.sh` | MCP 2026-07-28 against the official Python SDK client (needs `uv` and hive-mcp) |
+
+Code in `src/` must load on cljw, the default runtime. Its regex engine has
+no possessive quantifier (`++`, `*+`), and a character-class range with an
+escaped endpoint fails to compile or silently never matches. `bb test:cljw`
+is the check.
+
 bb-mcp never spawns hive-mcp: it is a client of an nREPL the hive-mcp JVM
 already serves (port 7910 by default).
 
@@ -62,6 +77,9 @@ bb mcp
 
 # Run tests (bb-mcp.test-runner, then bb-mcp.setup.suite)
 bb test
+
+# Run the suites on cljw, the default runtime
+bb test:cljw
 
 # Start directly
 bb -m bb-mcp.core

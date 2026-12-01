@@ -21,4 +21,7 @@
 
   test {:doc "Run tests"
         :task (do (shell "bb --config bb.edn -m bb-mcp.test-runner")
-                  (shell "bb --config bb.edn -m bb-mcp.setup.suite"))}}}
+                  (shell "bb --config bb.edn -m bb-mcp.setup.suite"))}
+
+  test:cljw {:doc "Run the suites on the cljw runtime, one process each (CLJW_BIN, else cljw on PATH); names each suite cljw cannot load"
+             :task (apply shell "bash" "scripts/test-cljw.sh" *command-line-args*)}}}

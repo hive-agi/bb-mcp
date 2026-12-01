@@ -121,11 +121,29 @@
   []
   (or (System/getenv "CLAUDE_SWARM_SLAVE_ID") "coordinator"))
 
+(defn forwarded-result
+  "What a forwarding handler returns for `parsed`, the value the host form
+   answered: a string (the joined text blocks), or a map of
+   :bb-mcp.forward/text and :bb-mcp.forward/structured when the hive handler
+   also gave a structuredContent. Pure.
+
+   The text is always the :result; it carries the piggyback blocks. The
+   structured value is passed on as :structured only when `structured?` (the
+   tool declares an outputSchema) and the call did not fail."
+  [parsed error? structured?]
+  (if (and (map? parsed) (contains? parsed :bb-mcp.forward/text))
+    (cond-> {:result (:bb-mcp.forward/text parsed) :error? error?}
+      (and structured? (not error?))
+      (assoc :structured (:bb-mcp.forward/structured parsed)))
+    {:result parsed :error? error?}))
+
 (defn- make-forwarding-handler
   "Create a handler that forwards calls to hive-mcp via nREPL.
    Uses the WRAPPED handler from server-context-atom to get piggyback messages.
-   Respects existing agent_id from args (injected by core.clj from env var)."
-  [tool-name key-rename]
+   Respects existing agent_id from args (injected by core.clj from env var).
+   `structured?` true passes the hive handler's structuredContent on (see
+   `forwarded-result`); it defaults to false."
+  [tool-name key-rename & [structured?]]
   (fn [args]
     (let [;; Reverse-rename sanitized property keys back to originals hive-mcp expects.
           args (if (empty? key-rename)
@@ -185,8 +203,14 @@
                                 [(:text result#)]
                                 ;; Fallback
                                 :else
-                                [(pr-str result#)])]
-                   (clojure.string/join "\n\n" (remove nil? texts#))))]
+                                [(pr-str result#)])
+                       text# (clojure.string/join "\n\n" (remove nil? texts#))
+                       structured# (when (map? result#) (:structuredContent result#))]
+                   ;; The text alone, as before, unless the handler also gave
+                   ;; a structured value; `forwarded-result` reads both shapes.
+                   (if (some? structured#)
+                     {:bb-mcp.forward/text text# :bb-mcp.forward/structured structured#}
+                     text#)))]
       (let [resp (nrepl/eval-code {:port nrepl-port
                                    :code code
                                    :timeout-ms (tool-timeout-ms tool-name (:timeout_ms args))})
@@ -198,8 +222,7 @@
                      (try (edn/read-string (:result resp)) (catch Exception _ (:result resp))))]
         (binding [*out* *err*]
           (println "[dynamic] has-markers:" (clojure.string/includes? (str parsed) "HIVEMIND")))
-        {:result parsed
-         :error? (:error? resp)}))))
+        (forwarded-result parsed (:error? resp) structured?)))))
 
 (defn- transform-tool
   "Transform a hive-mcp tool spec into a ForwardingTool.
@@ -224,7 +247,7 @@
                             title (assoc :title title)
                             annotations (assoc :annotations annotations)
                             output-schema (assoc :output-schema output-schema))
-                          (make-forwarding-handler name rename)
+                          (make-forwarding-handler name rename (some? output-schema))
                           deprecated)))
 
 (defn- log-stderr [& args]

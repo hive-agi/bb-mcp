@@ -672,6 +672,13 @@
 
     :else listening))
 
+(defn- listening-without
+  "`listening` once the request `id` was cancelled: a 2026-07-28 client
+   closes a subscription by cancelling its subscriptions/listen request, and
+   is told nothing on it afterwards. Any other id changes nothing. Pure."
+  [listening id]
+  (update listening :subscriptions disj id))
+
 (defn- list-changed-notifications
   "The notifications a tool-list change sends to `listening`: one bare for
    the handshake session, one per granted subscription. Pure."
@@ -706,7 +713,8 @@
    When a tool source is registered or removed, or says its list changed
    (`bb-mcp.tool-sources`), the client is told, where it was promised: the
    handshake session that was advertised tools.listChanged, and each
-   2026-07-28 subscription granted toolsListChanged (`listening-after`).
+   2026-07-28 subscription granted toolsListChanged (`listening-after`),
+   until the client cancels that subscription (`listening-without`).
 
    The session's Receptor is chosen when `initialize` arrives (via
    `:select-receptor`, a fn of the initialize request; default: from that
@@ -749,8 +757,9 @@
                                #(call-failed (:id msg) %)
                                send)
 
-             (and p (some? (cancelled-id msg)))
-             (inflight/cancel! p (cancelled-id msg))
+             (some? (cancelled-id msg))
+             (do (swap! listening listening-without (cancelled-id msg))
+                 (when p (inflight/cancel! p (cancelled-id msg))))
 
              :else
              (when-let [response (answer-safely msg')]

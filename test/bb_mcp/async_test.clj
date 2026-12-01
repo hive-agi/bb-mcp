@@ -135,7 +135,7 @@
     (is (= "" (async/drain! caller-a)) "a result is delivered once")))
 
 (deftest a-throwing-task-still-reports
-  (async/submit! caller-a "bash" (fn [] (throw (Error. "died"))))
+  (async/submit! caller-a "bash" (fn [] (assert false "died")))
   (let [[r] (block-results (await-drain 5000))]
     (is (= :error (:status r)))
     (is (str/includes? (:result r) "died"))))
