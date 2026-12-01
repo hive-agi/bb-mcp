@@ -29,7 +29,7 @@
 
 (defn- log-tool-call
   "Append tool call request + response to log file for debugging."
-  [tool-name args response elapsed-ms]
+  [tool-name args response elapsed-ms & [caller]]
   (try
     (let [response-text (get-in response [:result :content 0 :text])
           is-error? (get-in response [:result :isError])
@@ -41,6 +41,7 @@
                      "TOOL: " tool-name
                      (when is-error? " [ERROR]")
                      " (" elapsed-ms "ms)\n"
+                     (when caller (str "CALLER: " caller "\n"))
                      "ARGS: " (hp/json-encode args) "\n"
                      "RESP: " (or truncated "<nil>") "\n\n")]
       (locking log-lock (spit log-file entry :append true)))
@@ -98,6 +99,60 @@
       (System/getenv "BB_MCP_PROJECT_DIR")
       (System/getProperty "user.dir")))
 
+;; Client thread identity: a per-call session token from the request envelope
+
+(def ^:private thread-id-pattern
+  #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+(defn thread-token
+  "The session token of the client thread a `tools/call` names in its
+   `params._meta`, or nil. Pure.
+
+   One Codex app-server hosts several threads behind ONE process, so this
+   process's own token (the client pid) is the same for all of them, and their
+   lings, inbox routing and Sixth Sense cursors crossed. Codex stamps the
+   calling thread's id on every MCP tool call as `_meta.threadId` (codex-rs
+   core/src/mcp_tool_call.rs, with_mcp_tool_call_ids_meta). The model cannot
+   write it: it is on the request envelope, never in the arguments.
+
+   The token is the id's LAST eight hex digits. hive-dsl's session-id-shape?
+   accepts eight lowercase hex digits and no '-'. A Codex thread id is a
+   UUIDv7: its first digits are a timestamp, which threads started together
+   share, and its last are random.
+
+   Anything but a lowercase UUID string answers nil: a missing or malformed
+   stamp is never guessed from."
+  [meta]
+  (let [id (when (map? meta)
+             (or (get meta :threadId) (get meta "threadId")))]
+    (when (and (string? id) (re-matches thread-id-pattern id))
+      (subs id (- (count id) 8)))))
+
+(defn thread-stamp-applies?
+  "True when a client thread stamp may stand in for this process's session
+   token: only when that token is the process-id fallback. `source` is
+   BB_MCP_SESSION_SOURCE as start-bb-mcp.sh exports it (env: the caller set
+   BB_MCP_SESSION_ID; claude: a Claude Code session record; pid: neither) and
+   `session-id` is BB_MCP_SESSION_ID. An explicit id and a Claude session id
+   both outrank the stamp, so those sessions are identified as before. With no
+   launcher (no source), an id in the environment is an explicit one. Pure."
+  [source session-id]
+  (if (str/blank? source)
+    (str/blank? session-id)
+    (= "pid" source)))
+
+(def ^:private thread-stamp?
+  "Whether a `_meta.threadId` replaces the process session token for a call
+   (see `thread-stamp-applies?`). Redefined by tests."
+  (thread-stamp-applies? (System/getenv "BB_MCP_SESSION_SOURCE")
+                         (System/getenv "BB_MCP_SESSION_ID")))
+
+(defn- call-session-token
+  "The session token for one `tools/call` with envelope `meta`: the calling
+   thread's when it is stamped and may apply, else this process's."
+  [meta]
+  (or (when thread-stamp? (thread-token meta)) instance-id))
+
 (defn- inject-agent-context
   "Inject agent context from CLAUDE_SWARM_SLAVE_ID env var.
 
@@ -114,18 +169,21 @@
    - agent_id: only injected when args lack it (backward compat).
      For dispatch-type tools, user sets agent_id to the target,
      so bb-mcp must NOT overwrite it."
-  [args]
-  (let [agent-id (get-agent-id)
-        caller (caller-id agent-id instance-id)]
-    (cond-> (-> args
-                (assoc :_caller_id caller)
-                (with-caller-credential (getenv "HIVE_AGENT_CREDENTIAL")))
-      ;; Inject cwd when args don't already have a directory
-      (not (:directory args))
-      (assoc :_caller_cwd caller-cwd)
-      ;; Inject agent_id from env var when not already set
-      (and agent-id (not (:agent_id args)))
-      (assoc :agent_id agent-id))))
+  ;; `session-token` is the call's own (see call-session-token); without it,
+  ;; this process's instance-id.
+  ([args] (inject-agent-context args instance-id))
+  ([args session-token]
+   (let [agent-id (get-agent-id)
+         caller (caller-id agent-id (or session-token instance-id))]
+     (cond-> (-> args
+                 (assoc :_caller_id caller)
+                 (with-caller-credential (getenv "HIVE_AGENT_CREDENTIAL")))
+       ;; Inject cwd when args don't already have a directory
+       (not (:directory args))
+       (assoc :_caller_cwd caller-cwd)
+       ;; Inject agent_id from env var when not already set
+       (and agent-id (not (:agent_id args)))
+       (assoc :agent_id agent-id)))))
 
 ;; Native bb-mcp tools (bootstrapping essentials only)
 ;; File tools (read_file, file_write, glob_files, grep) are now loaded
@@ -193,10 +251,10 @@
   no pool, the read loop itself), so a tool that never returns would hold it
   forever. The abandoned work carries on in its own thread; only this
   server's attention is reclaimed."
-  [t arguments]
+  [t arguments & [session-token]]
   (let [work (future
                (try
-                 (tool/invoke t (inject-agent-context arguments))
+                 (tool/invoke t (inject-agent-context arguments session-token))
                  (catch Exception e {:result (str "Error: " (ex-message e)) :error? true})))
         outcome (deref work *tool-ceiling-ms* ::ceiling)]
     (if (= ::ceiling outcome)
@@ -216,18 +274,18 @@
 
 (defn- judged-invoke
   "The guard's verdict applied to one native call."
-  [t name arguments]
-  (let [decision (guard/decide name (inject-agent-context arguments))]
+  [t name arguments & [session-token]]
+  (let [decision (guard/decide name (inject-agent-context arguments session-token))]
     (cond
       (guard/denied? decision)
       {:result (guard/refusal-text name decision) :error? true}
 
       (guard/warned? decision)
-      (let [{:keys [result error?]} (invoke-safely t arguments)]
+      (let [{:keys [result error?]} (invoke-safely t arguments session-token)]
         {:result (str result "\n\n" (guard/warning-text decision))
          :error? error?})
 
-      :else (invoke-safely t arguments))))
+      :else (invoke-safely t arguments session-token))))
 
 (defn- async-invoke
   "The guard's verdict applied to one native call, then the call QUEUED.
@@ -235,11 +293,11 @@
    The guard runs first, on the caller's thread, so a denied call is refused
    in-band and never started; it judges the call as made, `async: true` put
    back (the tool never sees it). An allowed call returns its ack at once."
-  [t name arguments]
-  (let [decision (guard/decide name (inject-agent-context (assoc arguments :async true)))]
+  [t name arguments & [session-token]]
+  (let [decision (guard/decide name (inject-agent-context (assoc arguments :async true) session-token))]
     (if (guard/denied? decision)
       {:result (guard/refusal-text name decision) :error? true}
-      {:result (cond-> (async/submit! name #(invoke-safely t arguments))
+      {:result (cond-> (async/submit! name #(invoke-safely t arguments session-token))
                  (guard/warned? decision) (str "\n\n" (guard/warning-text decision)))
        :error? false})))
 
@@ -257,28 +315,33 @@
      else:  proceeds, gap or not.
 
    Blocks are appended on every outcome, a refusal included, as hive-mcp does."
-  [t name arguments]
+  [t name arguments & [session-token]]
   (if-not (contains? native-tool-names name)
-    (invoke-safely t arguments)
+    (invoke-safely t arguments session-token)
     (let [background? (async/requested? arguments)
           arguments   (async/strip arguments)
           outcome     (if background?
-                        (async-invoke t name arguments)
-                        (judged-invoke t name arguments))]
+                        (async-invoke t name arguments session-token)
+                        (judged-invoke t name arguments session-token))]
       (update outcome :result
-              #(piggyback/append (str %) (*drain-fn* name (inject-agent-context arguments)))))))
+              #(piggyback/append (str %) (*drain-fn* name (inject-agent-context arguments session-token)))))))
 
 (defn- call-tool
-  "Resolve, invoke, log, and build the tools/call response for `name`, shaped
-   for `revision` (default: `proto/protocol-version`)."
-  ([id name arguments] (call-tool id name arguments proto/protocol-version))
-  ([id name arguments revision]
+  "Resolve, invoke, log, and build the tools/call response for `name`.
+   `opts`: :revision shapes the result (default `proto/protocol-version`);
+   :session-token is the token the call is made as (default this process's
+   `instance-id`; see `call-session-token`)."
+  ([id name arguments] (call-tool id name arguments {}))
+  ([id name arguments {:keys [revision session-token]
+                       :or {revision proto/protocol-version
+                            session-token instance-id}}]
    (let [t0 (System/currentTimeMillis)]
      (if-let [t (find-tool name)]
-       (let [{:keys [result error?]} (guarded-invoke t name arguments)
+       (let [{:keys [result error?]} (guarded-invoke t name arguments session-token)
              result (piggyback/append (str result) (async/drain!))
              response (proto/tool-call-response id result error? revision)]
-         (log-tool-call name arguments response (- (System/currentTimeMillis) t0))
+         (log-tool-call name arguments response (- (System/currentTimeMillis) t0)
+                        (caller-id (get-agent-id) session-token))
          response)
        (proto/json-rpc-error id :jsonrpc/method-not-found (str "Unknown tool: " name))))))
 
@@ -329,7 +392,11 @@
    (session-revision msg)))
 
 (defmethod handle-method "tools/call" [{:keys [id params] :as msg}]
-  (call-tool id (:name params) (:arguments params) (session-revision msg)))
+  ;; The envelope (`params._meta`) is read here and nowhere else: identity
+  ;; never comes from `:arguments`, which the model writes.
+  (call-tool id (:name params) (:arguments params)
+             {:revision (session-revision msg)
+              :session-token (call-session-token (:_meta params))}))
 
 (defmethod handle-method "resources/list" [{:keys [id]}]
   (try

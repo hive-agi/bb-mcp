@@ -309,3 +309,77 @@
                                 revision))))
       (is (m/validate (mcp-schema/schema-for :call-tool-result revision)
                       (:result (proto/tool-call-response 3 "hello" false revision)))))))
+
+;; client thread identity: the tools/call envelope names the calling thread
+
+;; Two UUIDv7-shaped thread ids that SHARE their first eight hex digits, as
+;; threads started within the same minute do.
+(def ^:private thread-a "01a19a3b-7c4d-7e2f-9a10-1111aaaa0001")
+(def ^:private thread-b "01a19a3b-9f8e-7a1b-8c2d-2222bbbb0002")
+
+(deftest thread-token-is-the-last-eight-hex-of-a-thread-id
+  (is (= "aaaa0001" (core/thread-token {:threadId thread-a})))
+  (is (= "bbbb0002" (core/thread-token {"threadId" thread-b}))
+      "a string key reads the same")
+  (testing "two ids sharing their first eight hex stay distinct"
+    (is (= (subs thread-a 0 8) (subs thread-b 0 8)))
+    (is (not= (core/thread-token {:threadId thread-a})
+              (core/thread-token {:threadId thread-b})))))
+
+(deftest thread-token-refuses-anything-but-a-lowercase-uuid
+  (doseq [meta [nil {} "not-a-map" [:threadId thread-a]
+                {:threadId nil} {:threadId 42} {:threadId ""} {:threadId "   "}
+                {:threadId "01a19a3b"}
+                {:threadId (str thread-a " ")}
+                {:threadId (str/upper-case thread-a)}
+                {:threadId (str/replace thread-a "-" "")}
+                {:thread_id thread-a} {:sessionId thread-a}]]
+    (testing (pr-str meta)
+      (is (nil? (core/thread-token meta))))))
+
+(deftest thread-stamp-applies-only-over-the-pid-fallback
+  (is (true? (core/thread-stamp-applies? "pid" "1904350")))
+  (is (false? (core/thread-stamp-applies? "claude" "3f9a0c1e")))
+  (is (false? (core/thread-stamp-applies? "env" "deadbeef")))
+  (testing "with no launcher, an id in the environment is an explicit one"
+    (is (false? (core/thread-stamp-applies? nil "deadbeef")))
+    (is (true? (core/thread-stamp-applies? nil nil)))))
+
+(defn- caller-seen
+  "The `_caller_id` a tool receives for one tools/call whose params carry
+   `extra`, driven through run-server. `stamp?` is whether a thread stamp may
+   stand in for the process token."
+  [stamp? extra]
+  (let [seen  (atom nil)
+        probe (tool/native-tool {:name "probe"}
+                                (fn [args] (reset! seen args) {:result "ok" :error? false}))]
+    (with-redefs [core/get-tools (constantly [probe])
+                  core/getenv (constantly nil)
+                  core/thread-stamp? stamp?]
+      (run-messages [{:jsonrpc "2.0" :id 1 :method "tools/call"
+                      :params (merge {:name "probe" :arguments {}} extra)}]))
+    (:_caller_id @seen)))
+
+(deftest two-threads-behind-one-process-are-two-callers
+  (is (= "coordinator:aaaa0001" (caller-seen true {:_meta {:threadId thread-a}})))
+  (is (= "coordinator:bbbb0002" (caller-seen true {:_meta {:threadId thread-b}}))))
+
+(deftest a-call-without-a-usable-stamp-is-made-as-the-process
+  (let [own (caller-seen true {})]
+    (is (str/starts-with? own "coordinator:"))
+    (doseq [extra [{:_meta {}}
+                   {:_meta {:callId "call-1"}}
+                   {:_meta {:threadId "not-a-uuid"}}
+                   {:_meta "not-a-map"}]]
+      (testing (pr-str extra)
+        (is (= own (caller-seen true extra)))))))
+
+(deftest an-explicit-or-claude-session-outranks-the-stamp
+  (is (= (caller-seen false {})
+         (caller-seen false {:_meta {:threadId thread-a}}))))
+
+(deftest a-thread-id-in-the-arguments-is-never-identity
+  (is (= (caller-seen true {})
+         (caller-seen true {:arguments {:threadId thread-a
+                                        :_meta {:threadId thread-a}
+                                        :_caller_id "coordinator:forged"}}))))
