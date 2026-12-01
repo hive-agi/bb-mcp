@@ -27,6 +27,9 @@
 #   BB_MCP_SESSION_ID - session token of the caller id coordinator:<token> (default: the
 #                       first 8 hex digits of the Claude Code session id read from
 #                       $CLAUDE_SESSIONS_DIR/<client pid>.json, else the client pid)
+#                       Where neither is set (token = the client pid), a client that
+#                       stamps its thread on each call (Codex: _meta.threadId) is
+#                       identified per thread instead: coordinator:<last 8 hex of it>
 #   CLAUDE_SESSIONS_DIR - Claude Code session records (default ~/.claude/sessions)
 #   BB_MCP_NO_UPDATE_CHECK - 1 turns off the one-line stderr notice printed when a
 #                           newer bb-mcp release exists (checked at most once a day)
@@ -127,8 +130,23 @@ resolve_cljw() {
 # BB_MCP_SESSION_ID always wins. See scripts/session-id.sh.
 # shellcheck source=scripts/session-id.sh
 . "$SCRIPT_DIR/scripts/session-id.sh"
+#
+# BB_MCP_SESSION_SOURCE says where the token came from, so the server knows
+# whether a client's per-thread stamp (`_meta.threadId` on tools/call, which
+# Codex sends) may stand in for it: env (the caller set BB_MCP_SESSION_ID),
+# claude (a Claude Code session record) or pid (neither). Only pid yields.
 export_session_id() {
-    export BB_MCP_SESSION_ID="${BB_MCP_SESSION_ID:-$(claude_session_token "$PPID")}"
+    if [[ -n "${BB_MCP_SESSION_ID:-}" ]]; then
+        export BB_MCP_SESSION_SOURCE="${BB_MCP_SESSION_SOURCE:-env}"
+        return 0
+    fi
+    BB_MCP_SESSION_ID="$(claude_session_token "$PPID")"
+    if [[ "$BB_MCP_SESSION_ID" == "$PPID" ]]; then
+        BB_MCP_SESSION_SOURCE=pid
+    else
+        BB_MCP_SESSION_SOURCE=claude
+    fi
+    export BB_MCP_SESSION_ID BB_MCP_SESSION_SOURCE
 }
 
 start_bb() {
