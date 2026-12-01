@@ -7,6 +7,7 @@
             [bb-mcp.resources :as resources]
             [bb-mcp.sense.receptor :as receptor]
             [malli.core :as m]
+            [propolis.mcp.revisions :as revisions]
             [propolis.mcp.schema :as mcp-schema]))
 
 (def ^:private t1 (tool/native-tool {:name "t1"} (fn [_] {:result "1" :error? false})))
@@ -261,27 +262,45 @@
 (defn- answered-version [request]
   (get-in (core/handle-method request) [:result :protocolVersion]))
 
+(def ^:private handshake-revisions
+  "The served revisions an initialize can agree, newest first."
+  (filterv #(= :legacy (revisions/era %)) proto/supported-revisions))
+
+(def ^:private modern-revisions
+  "The served revisions a request names for itself, newest first."
+  (filterv #(= :modern (revisions/era %)) proto/supported-revisions))
+
 (deftest initialize-answers-the-revision-the-client-asked-for
-  (doseq [revision proto/supported-revisions]
+  (doseq [revision handshake-revisions]
     (testing revision
       (is (= revision (answered-version (initialize-with revision)))))))
 
-(deftest initialize-answers-the-newest-revision-for-one-it-does-not-serve
-  (doseq [requested ["2025-03-26" "2026-07-28" "1999-01-01"]]
+(deftest initialize-answers-the-newest-handshake-revision-for-one-it-cannot-agree
+  ;; 2026-07-28 is served, but never by initialize: it has no handshake.
+  (doseq [requested ["2026-07-28" "1999-01-01"]]
     (testing requested
-      (is (= (first proto/supported-revisions)
+      (is (= (first handshake-revisions)
              (answered-version (initialize-with requested)))))))
 
 (deftest initialize-without-a-version-answers-the-default
   (is (= proto/protocol-version
          (answered-version {:jsonrpc "2.0" :id 1 :method "initialize"}))))
 
-(deftest supported-revisions-are-newest-first-and-all-handshake-revisions
+(deftest supported-revisions-are-newest-first-and-every-one-is-answerable
   (is (= (reverse (sort proto/supported-revisions)) proto/supported-revisions))
-  (is (some #{proto/protocol-version} proto/supported-revisions))
-  (is (every? #(m/validate (mcp-schema/schema-for :initialize-result %)
-                           (:result (proto/initialize-response 1 {} nil %)))
-              proto/supported-revisions)))
+  (is (some #{proto/protocol-version} handshake-revisions))
+  (is (seq modern-revisions))
+  (is (= (set proto/supported-revisions)
+         (set (concat handshake-revisions modern-revisions)))
+      "every served revision is one propolis models")
+  (testing "a handshake revision has an initialize result"
+    (is (every? #(m/validate (mcp-schema/schema-for :initialize-result %)
+                             (:result (proto/initialize-response 1 {} nil %)))
+                handshake-revisions)))
+  (testing "a modern revision has a discover result in its place"
+    (is (every? #(m/validate (mcp-schema/schema-for :discover-result %)
+                             (:result (proto/discover-response 1 {} "route map")))
+                modern-revisions))))
 
 (deftest the-agreed-revision-rides-on-every-later-message
   (defmethod core/handle-method "test/revision" [{:keys [id] :session/keys [revision]}]
@@ -397,3 +416,218 @@
          (caller-seen true {:arguments {:threadId thread-a
                                         :_meta {:threadId thread-a}
                                         :_caller_id "coordinator:forged"}}))))
+
+;; the tool-call log is named for a user on every runtime
+
+(deftest log-user-is-the-first-name-a-runtime-gives
+  (is (= "ana" (core/log-user ["ana" "other" "third"])))
+  (testing "a runtime whose user.name is blank falls through to the environment"
+    (is (= "ana" (core/log-user ["" "ana" nil])))
+    (is (= "ana" (core/log-user [nil "   " "ana"]))))
+  (testing "no name at all is still a name, never an empty one"
+    (is (= "unknown" (core/log-user [nil "" "  "])))
+    (is (= "unknown" (core/log-user [])))))
+
+;; ping: part of every handshake revision
+
+(deftest ping-is-answered-with-an-empty-result
+  (is (= (proto/json-rpc-response 4 {})
+         (core/handle-request {:jsonrpc "2.0" :id 4 :method "ping"}))))
+
+;; 2026-07-28: no handshake, each request names its own revision
+
+(def ^:private modern (first modern-revisions))
+
+(defn- modern-request
+  "A request `method` that names `version` for itself, as 2026-07-28 does."
+  ([id method] (modern-request id method modern))
+  ([id method version] (modern-request id method version {}))
+  ([id method version params]
+   {:jsonrpc "2.0" :id id :method method
+    :params (assoc params :_meta {(keyword proto/protocol-version-key) version})}))
+
+(def ^:private echo-spec
+  {:name "echo" :description "Echo input" :schema {:type "object" :properties {}}})
+
+(deftest meta-value-reads-a-key-the-decoder-kept-or-keywordized
+  (is (= modern (proto/meta-value {proto/protocol-version-key modern}
+                                  proto/protocol-version-key)))
+  (is (= modern (proto/meta-value {(keyword proto/protocol-version-key) modern}
+                                  proto/protocol-version-key)))
+  (doseq [meta [nil {} "not-a-map" {:protocolVersion modern}]]
+    (testing (pr-str meta)
+      (is (nil? (proto/meta-value meta proto/protocol-version-key))))))
+
+(deftest a-modern-request-is-answered-in-the-revision-it-names
+  (with-redefs [core/get-tools (constantly [(tool/native-tool echo-spec (fn [_] {:result "ok" :error? false}))])]
+    (let [listed (:result (core/handle-request (modern-request 1 "tools/list")))
+          called (:result (core/handle-request
+                           (modern-request 2 "tools/call" modern {:name "echo" :arguments {}})))]
+      (is (m/validate (mcp-schema/schema-for :list-tools-result modern) listed))
+      (is (= "complete" (:resultType listed)))
+      (is (= ["echo"] (mapv :name (:tools listed))))
+      (is (m/validate (mcp-schema/schema-for :call-tool-result modern) called))
+      (is (= "complete" (:resultType called)))
+      (is (= "ok" (get-in called [:content 0 :text]))))))
+
+(deftest a-modern-request-with-a-string-meta-key-reads-the-same
+  (is (= "complete"
+         (get-in (core/handle-request
+                  {:jsonrpc "2.0" :id 1 :method "prompts/list"
+                   :params {:_meta {proto/protocol-version-key modern}}})
+                 [:result :resultType]))))
+
+(deftest a-handshake-request-carries-no-modern-fields
+  (is (= {:prompts []}
+         (:result (core/handle-request {:jsonrpc "2.0" :id 1 :method "prompts/list"})))))
+
+(deftest a-version-this-server-does-not-answer-per-request-is-refused
+  ;; A handshake revision named per request is refused too: it is agreed by
+  ;; initialize, never by `_meta`.
+  (doseq [requested ["1900-01-01" "2025-11-25" proto/protocol-version]]
+    (testing requested
+      (let [error (:error (core/handle-request (modern-request 7 "tools/list" requested)))]
+        (is (= -32022 (:code error)))
+        (is (= {:supported proto/supported-revisions :requested requested}
+               (:data error)))))))
+
+(deftest a-refused-notification-is-not-answered
+  (is (nil? (core/handle-request
+             (dissoc (modern-request nil "notifications/cancelled" "1900-01-01") :id)))))
+
+(deftest methods-the-modern-era-dropped-are-not-found-there
+  (doseq [method ["ping" "initialize"]]
+    (testing method
+      (is (= -32601 (get-in (core/handle-request (modern-request 3 method))
+                            [:error :code]))))))
+
+(deftest discover-names-the-served-revisions-and-the-capabilities
+  (doseq [request [(modern-request 1 "server/discover")
+                   ;; A client probes with discover before it knows anything;
+                   ;; a bare probe is answered all the same.
+                   {:jsonrpc "2.0" :id 1 :method "server/discover"}]]
+    (let [result (:result (core/handle-request request))]
+      (is (m/validate (mcp-schema/schema-for :discover-result modern) result))
+      (is (= proto/supported-revisions (:supportedVersions result)))
+      (is (= proto/base-capabilities (:capabilities result)))
+      (is (string? (:instructions result)) "the tool route map rides on discover")
+      (is (= {:name proto/server-name :version proto/server-version}
+             (get-in result [:_meta proto/server-info-key]))))))
+
+(deftest a-modern-request-leaves-the-session-revision-alone
+  (defmethod core/handle-method "test/revision" [{:keys [id] :session/keys [revision]}]
+    (proto/json-rpc-response id {:revision revision}))
+  (try
+    (let [out (run-messages [(assoc (initialize-with "2025-06-18") :id 1)
+                             (modern-request 2 "test/revision")
+                             {:jsonrpc "2.0" :id 3 :method "test/revision"}])]
+      (is (= [1 2 3] (mapv :id out)))
+      (is (= modern (get-in (nth out 1) [:result :revision])))
+      (is (= "2025-06-18" (get-in (nth out 2) [:result :revision]))
+          "one connection serves both eras"))
+    (finally (remove-method core/handle-method "test/revision"))))
+
+(deftest a-subscription-is-acknowledged-with-nothing-granted
+  (let [out (run-messages [(modern-request 9 "subscriptions/listen" modern
+                                           {:notifications {:toolsListChanged true}})
+                           (modern-request 10 "prompts/list")])
+        [ack prompts] out]
+    (is (= 2 (count out)) "the subscription is never answered with a result")
+    (is (= "notifications/subscriptions/acknowledged" (:method ack)))
+    (is (not (contains? ack :id)))
+    (is (= {} (get-in ack [:params :notifications]))
+        "this server's lists do not change")
+    (is (= 9 (get-in ack [:params :_meta proto/subscription-id-key])))
+    (is (= 10 (:id prompts)))))
+
+;; JSON-RPC batches (2025-03-26)
+
+(deftest a-batch-is-answered-as-one-batch-in-order
+  (let [out (run-messages [[{:jsonrpc "2.0" :id 1 :method "ping"}
+                            {:jsonrpc "2.0" :method "notifications/x"}
+                            {:jsonrpc "2.0" :id 2 :method "prompts/list"}]
+                           {:jsonrpc "2.0" :id 3 :method "ping"}])]
+    (is (= [[(proto/json-rpc-response 1 {})
+             (proto/json-rpc-response 2 {:prompts []})]
+            (proto/json-rpc-response 3 {})]
+           out))))
+
+(deftest a-batch-of-notifications-is-not-answered
+  (is (= [(proto/json-rpc-response 2 {})]
+         (run-messages [[{:jsonrpc "2.0" :method "notifications/x"}
+                         {:jsonrpc "2.0" :method "notifications/y"}]
+                        {:jsonrpc "2.0" :id 2 :method "ping"}]))))
+
+(deftest a-malformed-batch-gets-one-invalid-request-error
+  (doseq [batch [[] [1 2] [{:jsonrpc "2.0" :id 1 :method "ping"} "x"]]]
+    (testing (pr-str batch)
+      (let [out (run-messages [batch {:jsonrpc "2.0" :id 2 :method "ping"}])]
+        (is (= 2 (count out)))
+        (is (= -32600 (get-in (first out) [:error :code])))
+        (is (= (proto/json-rpc-response 2 {}) (second out))
+            "the server goes on")))))
+
+(deftest a-batch-line-is-read-and-written-whole
+  (is (= [{:id 1 :method "ping"} {:method "notifications/x"}]
+         (with-in-str "[{\"id\":1,\"method\":\"ping\"},{\"method\":\"notifications/x\"}]\n"
+           (proto/read-msg (proto/stdio-transport)))))
+  (is (= "[{\"a\":1},{\"b\":2}]"
+         (str/trim (with-out-str
+                     (proto/write-msg (proto/stdio-transport) [{:a 1} {:b 2}]))))))
+
+;; tool definitions and results use what each revision has
+
+(def ^:private rich-spec
+  (assoc echo-spec
+         :title "Echo"
+         :annotations {:readOnlyHint true}
+         :output-schema {:type "object" :properties {:x {:type "integer"}}}))
+
+(deftest a-tool-definition-carries-only-the-fields-its-revision-has
+  (is (= #{:name :description :inputSchema}
+         (set (keys (proto/tool-definition "2024-11-05" rich-spec)))))
+  (is (= #{:name :description :inputSchema :annotations}
+         (set (keys (proto/tool-definition "2025-03-26" rich-spec)))))
+  (doseq [revision ["2025-06-18" "2025-11-25" "2026-07-28"]]
+    (testing revision
+      (is (= {:name "echo" :description "Echo input"
+              :inputSchema {:type "object" :properties {}}
+              :title "Echo" :annotations {:readOnlyHint true}
+              :outputSchema {:type "object" :properties {:x {:type "integer"}}}}
+             (proto/tool-definition revision rich-spec)))))
+  (testing "a spec that declares none carries none"
+    (is (= #{:name :description :inputSchema}
+           (set (keys (proto/tool-definition "2026-07-28" echo-spec)))))))
+
+(deftest rich-tool-lists-conform-on-every-supported-revision
+  (doseq [revision proto/supported-revisions]
+    (testing revision
+      (is (m/validate (mcp-schema/schema-for :list-tools-result revision)
+                      (:result (proto/tools-list-response 2 [rich-spec] revision)))))))
+
+(deftest the-native-tools-declare-a-title-and-hints
+  (doseq [spec (map tool/tool-spec (#'core/get-tools [(constantly @#'core/native-tools)]))]
+    (testing (:name spec)
+      (is (string? (:title spec)))
+      (is (true? (get-in spec [:annotations :destructiveHint]))))))
+
+(defn- structured-call
+  "The tools/call result, in `revision`, of a tool whose outcome carries the
+   structured value `structured` beside its text."
+  [revision structured]
+  (with-redefs [core/get-tools
+                (constantly [(tool/native-tool echo-spec
+                                               (fn [_] {:result "x is 1" :error? false
+                                                        :structured structured}))])]
+    (:result (#'core/call-tool 1 "echo" {} {:revision revision}))))
+
+(deftest a-structured-value-rides-beside-the-text-where-the-revision-has-it
+  (doseq [revision proto/supported-revisions]
+    (testing revision
+      (let [result (structured-call revision {:x 1})]
+        (is (m/validate (mcp-schema/schema-for :call-tool-result revision) result))
+        (is (= "x is 1" (get-in result [:content 0 :text])) "the text block stays")
+        (is (= (when (revisions/feature? revision :structured-content) {:x 1})
+               (:structuredContent result))))))
+  (testing "a tool that gives none sends none"
+    (is (not (contains? (structured-call "2025-11-25" nil) :structuredContent)))))

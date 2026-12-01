@@ -177,7 +177,8 @@ Every step is idempotent and reported as a row (`ok`, `changed`, `planned`,
 | `codex` | When `~/.codex` exists (or `--client codex`): upserts `[mcp_servers.hive]` in `~/.codex/config.toml` with the expanded anchor path, keeping every other table and comment, after backing the file up once as `config.toml.bak-<timestamp>`. |
 
 Your own env vars on an existing hive entry (for example `BB_MCP_RUNTIME`)
-are kept. `HIVE_MCP_DIR` is removed (bb-mcp never reads it), and
+are kept. `HIVE_MCP_DIR` is removed (a client entry must not pin a checkout;
+see [the socket section](#the-hive-mcp-nrepl-unix-socket) for its one use), and
 `BB_MCP_NREPL_PORT` is set only when you pass `--port`. `--dry-run` prints the
 plan, ops included, without writing anything.
 
@@ -264,17 +265,20 @@ client's cwd, and the nREPL port is resolved in this order:
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `BB_MCP_RUNTIME` | `cljw` (ClojureWasm) or `bb` (babashka). cljw falls back to bb when no usable cljw is found. | `cljw` |
-| `BB_MCP_NREPL_PORT` | nREPL port of the hive-mcp backend | `<project>/.nrepl-port`, else 7910 |
+| `BB_MCP_NREPL_PORT` | nREPL port `clojure_eval` uses when a call names none: a project's REPL, not the hive-mcp host (that is `HIVE_MCP_NREPL_PORT`) | `<project>/.nrepl-port`, else 7910 |
 | `HIVE_MCP_NREPL_PORT` | nREPL port the forwarded hive tools, tool loading and MCP resources dial. Never read from `.nrepl-port` or `BB_MCP_NREPL_PORT`, so a project's own REPL is not mistaken for the hive host | 7910 |
 | `BB_MCP_HIVE_NREPL_PORT` | Deprecated alias of `HIVE_MCP_NREPL_PORT`, read only when that is unset; prints one stderr warning per process | unset |
 | `HIVE_MCP_NREPL_SOCKET` | Path of hive-mcp's nREPL Unix socket (see [The hive-mcp nREPL Unix socket](#the-hive-mcp-nrepl-unix-socket)) | discovered |
 | `BB_MCP_PROJECT_DIR` | Project directory (scopes tools; holds `.nrepl-port`) | the client's cwd |
 | `BB_MCP_TOOL_SCHEMA` | `compact` advertises each tool's core parameters and still accepts the rest (per-command params on demand via `command='carto describe' of='<cmd>'`); `full` advertises every tool parameter | `compact` |
 | `BB_MCP_NO_UPDATE_CHECK` | `1` turns off the startup release notice (see [Updates](#updates)) | off |
+| `BB_MCP_EXTENSIONS` | Comma-separated `ns/init-fn` names, each called once before the server reads its first message (see [Extensions](#extensions)) | unset |
 | `CLJW_BIN` | cljw binary for the cljw runtime | config.edn `:runtimes :cljw :binary`, then `cljw` on PATH |
 
 Set these in the client's server entry only when you need a non-default
-value. Never put `HIVE_MCP_DIR` in an MCP client config: bb-mcp does not read it.
+value. Never put `HIVE_MCP_DIR` in an MCP client config: `bb-mcp setup`
+removes it. The server reads it for one thing only, finding the nREPL socket,
+and only from the environment it inherits.
 
 `BB_MCP_NREPL_PORT` is unchanged and is a different thing: it is the project
 port `clojure_eval` uses, never the hive-mcp host's port.
@@ -294,10 +298,91 @@ found, else TCP on the hive port. The socket is chosen in this order:
    `$XDG_RUNTIME_DIR/hive/mcp-nrepl.sock` (or `<tmpdir>/hive-<uid>/mcp-nrepl.sock`)
    when it exists, then TCP.
 
+The `<HIVE_MCP_DIR>/.nrepl-socket` step applies only when `HIVE_MCP_DIR` is
+exported in the environment the client starts bb-mcp from. `bb-mcp setup`
+never writes it into a client entry, so a client that does not inherit your
+shell skips this step and uses the standard path or `HIVE_MCP_NREPL_SOCKET`.
+
 A socket that cannot be connected (missing, refused, connect timeout) falls
-back to TCP within the call's timeout. Once the request has been sent on the
-socket there is no TCP fallback: retrying would evaluate the code twice. With
-no socket found, bb-mcp talks TCP exactly as before.
+back to TCP within the call's timeout, and bb-mcp says so once per socket on
+stderr. Once the request has been sent on the socket there is no TCP
+fallback: retrying would evaluate the code twice; a failure after that names
+the socket. With no socket found, bb-mcp talks TCP exactly as before.
+
+The connect wait is bounded on the babashka runtime: 2 s, or half the call's
+timeout when that is shorter. The ClojureWasm runtime has no connect bound.
+A missing or refused socket still fails at once there; only a listener whose
+backlog is full can make the connect wait.
+
+### MCP protocol revisions
+
+bb-mcp answers these revisions of the Model Context Protocol, newest first:
+`2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`. The
+revision table and the result shapes come from
+[propolis](https://github.com/hive-agi/propolis).
+
+| Revisions | How the revision is agreed |
+|-----------|----------------------------|
+| `2024-11-05` to `2025-11-25` | Once, by `initialize`. The client gets the revision it asked for when it is one of these, else `2025-11-25`. |
+| `2026-07-28` | Per request. There is no handshake: a request names the revision in `params._meta["io.modelcontextprotocol/protocolVersion"]` and is answered in it. `server/discover` returns what `initialize` used to. A version bb-mcp does not answer this way gets error `-32022` with the served list. |
+
+One connection serves both: a request that names `2026-07-28` is answered in
+it whatever `initialize` agreed, and every other request in the session's
+revision. Details:
+
+- `ping` is answered in the handshake revisions. `2026-07-28` removed `ping`
+  and `initialize`; there they are answered with method-not-found.
+- A JSON-RPC batch (`2025-03-26`) is answered as one batch, in order. Its
+  calls run one after another, not on the worker pool.
+- `subscriptions/listen` (`2026-07-28`) is acknowledged. `toolsListChanged`
+  is granted only when an [extension](#extensions) has registered a tool
+  source; nothing else is ever granted, because prompts and resources do not
+  change.
+- A tool definition carries `title`, `annotations` and `outputSchema` only
+  on the revisions that define each field, and only for a tool that declares
+  it. The native tools declare a title and hints; a forwarded tool carries
+  whatever hive-mcp declares for it.
+- A tool result is one text block. A tool whose outcome carries a structured
+  value also gets `structuredContent` beside the text, on `2025-06-18` and
+  later. No forwarded tool does that yet, so today every result is text.
+
+### Extensions
+
+An extension adds tools to a head without changing bb-mcp. Set
+`BB_MCP_EXTENSIONS` to a comma-separated list of `namespace/init-fn` names.
+Each init fn takes no arguments and is called once, before the server reads
+its first message. An init fn that fails or does not resolve is logged on
+stderr and skipped; the server still starts. The namespace must be on the
+runtime's classpath (for the cljw runtime: in the `:cljw` alias of
+`deps.edn`).
+
+An init fn registers a tool source with `bb-mcp.tool-sources`:
+
+```clojure
+(ns my.extension
+  (:require [bb-mcp.tool :as tool]
+            [bb-mcp.tool-sources :as tool-sources]))
+
+(defn init! []
+  (tool-sources/register!
+   ::my-tools
+   (fn [] [(tool/native-tool {:name "hello"
+                              :description "Say hello"
+                              :schema {:type "object" :properties {}}}
+                             (fn [_args] {:result "hello" :error? false}))])
+   {:guarded? true}))
+```
+
+- The source is a zero-arg fn returning tools. It is called on every
+  `tools/list` and every call, so its list may change over time. When it
+  does, call `tool-sources/notify-list-changed!` and the client is told.
+- The built-in tools come first and their names win: an extension can add a
+  tool, never replace `bash`, `clojure_eval` or a hive tool.
+- `:guarded? true` makes this head judge the source's tools with the guard,
+  queue them under `async`, and append piggyback blocks, as it does for its
+  native tools. Leave it out for tools that go through hive-mcp's own gate.
+- With a source registered, `initialize` and `server/discover` advertise
+  `tools.listChanged: true`. With none, nothing changes.
 
 ### Caller identity
 

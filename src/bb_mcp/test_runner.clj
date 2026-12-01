@@ -23,7 +23,9 @@
             [bb-mcp.tools.nrepl-test]
             [bb-mcp.protocol-test]
             [bb-mcp.hive-port-test]
-            [bb-mcp.tools.route-map-test]))
+            [bb-mcp.tools.route-map-test]
+            [bb-mcp.tool-sources-test]
+            [bb-mcp.runtime-deps-test]))
 
 (def ^:private portable-suites
   "Suites every runtime must run. Nothing here names a host primitive."
@@ -49,7 +51,9 @@
    'bb-mcp.tools.bash.remote-test
    'bb-mcp.async-test
    'bb-mcp.resources-test
-   'bb-mcp.resources-policy-test])
+   'bb-mcp.resources-policy-test
+   'bb-mcp.tool-sources-test
+   'bb-mcp.runtime-deps-test])
 
 (def ^:private host-suites
   "Suites whose SUBJECT is a host primitive some runtime may not have. A
