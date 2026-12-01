@@ -49,7 +49,24 @@
    protocolVersion, or a request that arrives before any initialize."
   "2024-11-05")
 (def server-name "bb-mcp")
-(def server-version "0.1.0")
+(defn version-from
+  "The server version: `launcher`, what start-bb-mcp.sh resolved from the
+   release tags (BB_MCP_VERSION), else `version-file`, the text of the
+   VERSION file, else \"unknown\". Blank counts as absent. Pure."
+  [launcher version-file]
+  (or (some-> launcher str str/trim not-empty)
+      (some-> version-file str str/trim not-empty)
+      "unknown"))
+
+(defn- version-file-text
+  "The text of ./VERSION, nil when it cannot be read."
+  []
+  (try (slurp "VERSION")
+       (catch Exception _no-version-file nil)))
+
+(def server-version
+  "The version sent as serverInfo.version, read once at load."
+  (version-from (System/getenv "BB_MCP_VERSION") (version-file-text)))
 
 ;; JSON-RPC helpers
 (defn json-rpc-response [id result]

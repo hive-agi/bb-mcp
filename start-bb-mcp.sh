@@ -31,6 +31,9 @@
 #                       stamps its thread on each call (Codex: _meta.threadId) is
 #                       identified per thread instead: coordinator:<last 8 hex of it>
 #   CLAUDE_SESSIONS_DIR - Claude Code session records (default ~/.claude/sessions)
+#   BB_MCP_VERSION    - version answered as serverInfo.version (default: the newest
+#                       release tag this checkout contains, +dev.g<sha> when its
+#                       files differ from it; see scripts/version.sh)
 #   BB_MCP_NO_UPDATE_CHECK - 1 turns off the one-line stderr notice printed when a
 #                           newer bb-mcp release exists (checked at most once a day)
 
@@ -149,7 +152,17 @@ export_session_id() {
     export BB_MCP_SESSION_ID BB_MCP_SESSION_SOURCE
 }
 
+# The release this checkout runs, answered as serverInfo.version. Resolved
+# here because cljw has no subprocess. A launcher-set BB_MCP_VERSION wins.
+# shellcheck source=scripts/version.sh
+. "$SCRIPT_DIR/scripts/version.sh"
+export_version() {
+    [[ -n "${BB_MCP_VERSION:-}" ]] || BB_MCP_VERSION="$(bb_mcp_checkout_version "$SCRIPT_DIR")"
+    export BB_MCP_VERSION
+}
+
 start_bb() {
+    export_version
     export_session_id
     exec bb -m bb-mcp.core
 }
@@ -166,6 +179,7 @@ start_release_notice() {
 }
 
 start_cljw() {
+    export_version
     export_session_id
     start_release_notice
     # -A:cljw, not -cp src: cljw ignores bb.edn, and -cp takes directories only,

@@ -6,6 +6,7 @@
             [bb-mcp.protocol :as proto]
             [bb-mcp.sense.core :as sense]
             [bb-mcp.sense.receptor :as receptor]
+            [bb-mcp.stub-ns :as stub-ns]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]))
 
@@ -517,8 +518,8 @@
     (when state (let [n (create-ns state-ns)] (doseq [[k v] state] (intern n k v))))
     (f)
     (finally
-      (remove-ns api-ns)
-      (remove-ns state-ns))))
+      (stub-ns/forget! api-ns)
+      (stub-ns/forget! state-ns))))
 
 (defn- eval-drain
   "Evaluate `drain-form` as the hive JVM would and read it as the feed does."

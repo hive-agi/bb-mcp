@@ -73,3 +73,69 @@
       (is (= "7" (session-token 7 dir)))
       (is (= "424242" (session-token 424242 dir)))
       (is (= "424242" (session-token 424242 (str dir "/missing")))))))
+
+(defn- git!
+  "Run git ARGS in DIR with a fixed identity and no signing; trimmed stdout."
+  [dir & args]
+  (str/trim (:out (apply p/sh {:dir dir :continue true}
+                         "git" "-c" "user.name=test" "-c" "user.email=test@example.invalid"
+                         "-c" "commit.gpgsign=false" "-c" "tag.gpgsign=false"
+                         args))))
+
+(defn- checkout-version
+  "Run scripts/version.sh's bb_mcp_checkout_version for DIR."
+  [dir]
+  (let [r (p/sh {:continue true}
+                "bash" "-c" (str ". " (fs/absolutize "scripts/version.sh")
+                                 " && bb_mcp_checkout_version \"$1\"")
+                "_" (str dir))]
+    (str/trim (:out r))))
+
+(defn- released-repo
+  "A repository shaped like bb-mcp's: work on staging, each release a merge
+   commit on main carrying the tag. Left on staging. Returns its path."
+  []
+  (let [dir (str (fs/create-temp-dir {:prefix "bb-mcp-version"}))
+        commit! (fn [text] (spit (str (fs/path dir "file.txt")) text)
+                  (git! dir "add" "file.txt")
+                  (git! dir "commit" "-q" "-m" text))
+        release! (fn [tag] (git! dir "checkout" "-q" "main")
+                   (git! dir "merge" "-q" "--no-ff" "-m" (str "release " tag) "staging")
+                   (git! dir "tag" tag)
+                   (git! dir "checkout" "-q" "staging"))]
+    (git! dir "init" "-q" "-b" "main")
+    (commit! "root")
+    (git! dir "checkout" "-q" "-b" "staging")
+    (commit! "one")
+    (release! "v1.2.3")
+    (commit! "two")
+    (release! "v1.2.4")
+    dir))
+
+(deftest the-checkout-version-is-the-newest-release-the-checkout-contains
+  ;; kanban 20261201102058-3a00e9fa: release tags sit on main's merge commits,
+  ;; which staging does not descend from, so `git describe` answers an old tag.
+  (let [dir (released-repo)]
+    (testing "staging at the released commit answers the release"
+      (is (= "1.2.4" (checkout-version dir))))
+    (testing "an uncommitted edit marks it as a development checkout"
+      (spit (str (fs/path dir "file.txt")) "edited")
+      (is (= (str "1.2.4+dev.g" (subs (git! dir "rev-parse" "HEAD") 0 7))
+             (checkout-version dir)))
+      (git! dir "checkout" "-q" "--" "file.txt"))
+    (testing "a commit after the release does too"
+      (spit (str (fs/path dir "file.txt")) "three")
+      (git! dir "commit" "-q" "-a" "-m" "three")
+      (is (= (str "1.2.4+dev.g" (subs (git! dir "rev-parse" "HEAD") 0 7))
+             (checkout-version dir))))
+    (testing "a checkout behind the newest release answers the one it holds"
+      (git! dir "checkout" "-q" "--detach" "v1.2.3^2")
+      (is (= "1.2.3" (checkout-version dir))))))
+
+(deftest outside-a-repository-the-version-file-answers
+  (let [dir (str (fs/create-temp-dir {:prefix "bb-mcp-version"}))]
+    (testing "no repository and no VERSION file"
+      (is (= "unknown" (checkout-version dir))))
+    (testing "a VERSION file"
+      (spit (str (fs/path dir "VERSION")) "1.4.0\n")
+      (is (= "1.4.0" (checkout-version dir))))))

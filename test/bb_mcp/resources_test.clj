@@ -1,6 +1,7 @@
 (ns bb-mcp.resources-test
   (:require [bb-mcp.core :as core]
             [bb-mcp.resources :as resources]
+            [bb-mcp.stub-ns :as stub-ns]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.generators :as gen]
             [hive-test.trifecta :refer [deftrifecta]]))
@@ -103,8 +104,11 @@
     (try
       ;; A legacy host has no optional namespace; the generated form must
       ;; execute, not merely be printable, without resolving the registry.
-      (is (= [] (get-in (listing) [:result :resources])))
-      (is (= -32002 (get-in (request "workflow://demo") [:error :code])))
+      (if stub-ns/missing-namespace-is-file-not-found?
+        (do (is (= [] (get-in (listing) [:result :resources])))
+            (is (= -32002 (get-in (request "workflow://demo") [:error :code]))))
+        (stub-ns/without-jvm-missing-namespace
+         "adapter-executes-against-stub-host: the legacy host branch"))
       (create-ns host-ns)
       (intern host-ns 'list-addons (fn [] [{:name "stub" :state :active
                                             :capabilities #{:resources}}]))
@@ -122,5 +126,5 @@
         (is (= -32002 (get-in (request uri) [:error :code])) uri))
       (is (= ["workflow://demo"] @reads))
       (finally
-        (remove-ns contract-ns)
-        (remove-ns host-ns)))))
+        (stub-ns/forget! contract-ns)
+        (stub-ns/forget! host-ns)))))

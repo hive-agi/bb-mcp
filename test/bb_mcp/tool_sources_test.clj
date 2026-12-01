@@ -4,6 +4,8 @@
    the client the list changed)."
   (:require [clojure.test :refer [deftest testing is use-fixtures]]
             [clojure.string :as str]
+            [clojure.test.check.generators :as gen]
+            [hive-test.trifecta :refer [deftrifecta]]
             [bb-mcp.core :as core]
             [bb-mcp.protocol :as proto]
             [bb-mcp.sense.receptor :as receptor]
@@ -205,6 +207,86 @@
                                   ping])]
     (is (= {} (get-in ack [:params :notifications])))
     (is (= [(proto/json-rpc-response 99 {})] more))))
+
+(defn- cancel [id]
+  {:jsonrpc "2.0" :method "notifications/cancelled" :params {:requestId id}})
+
+(deftest a-cancelled-subscription-is-told-nothing-more
+  (sources/register! ::a (constantly [ta]))
+  (let [[_ack-9 _ack-b & more] (run-script [(listen 9 {:toolsListChanged true})
+                                            (listen "b" {:toolsListChanged true})
+                                            (cancel 9)
+                                            sources/notify-list-changed!
+                                            (cancel "never-listened")
+                                            sources/notify-list-changed!
+                                            ping])]
+    (is (= [(proto/tools-list-changed "b")
+            (proto/tools-list-changed "b")
+            (proto/json-rpc-response 99 {})]
+           more)
+        "the subscription still open hears each change; the cancelled one hears none")))
+
+(defn told
+  "Subject: the subscription ids a tool-list change reaches after `events`,
+   each [:listen id granted?] (an acknowledgement sent) or [:cancel id]."
+  [events]
+  (let [after (reduce (fn [listening [kind id granted?]]
+                        (case kind
+                          :listen (#'core/listening-after
+                                   listening
+                                   (proto/subscription-acknowledged
+                                    id (if granted? {:toolsListChanged true} {})))
+                          :cancel (#'core/listening-without listening id)))
+                      @#'core/nobody-listening
+                      events)]
+    {:events events
+     :told (mapv #(get-in % [:params :_meta proto/subscription-id-key])
+                 (#'core/list-changed-notifications after))}))
+
+(defn- told-oracle
+  "The same rule over a plain set: a granted listen opens, a cancel closes."
+  [events]
+  (vec (sort (reduce (fn [open [kind id granted?]]
+                       (cond (= :cancel kind) (disj open id)
+                             granted? (conj open id)
+                             :else open))
+                     #{}
+                     events))))
+
+(def ^:private gen-subscription-event
+  (gen/one-of
+   [(gen/tuple (gen/return :listen) (gen/choose 1 5) gen/boolean)
+    (gen/tuple (gen/return :cancel) (gen/choose 1 5))]))
+
+(deftrifecta subscriptions-told
+  #'told
+  {:golden-path "test/golden/subscriptions-told.edn"
+   :cases {:nobody []
+           :one-granted [[:listen 1 true]]
+           :one-not-granted [[:listen 1 false]]
+           :cancelled [[:listen 1 true] [:cancel 1]]
+           :another-stays [[:listen 1 true] [:listen 2 true] [:cancel 1]]
+           :cancel-of-a-stranger [[:listen 1 true] [:cancel 3]]
+           :cancel-before-listen [[:cancel 1] [:listen 1 true]]
+           :listen-again [[:listen 1 true] [:cancel 1] [:listen 1 true]]}
+   :gen (gen/vector gen-subscription-event 0 12)
+   :pred (fn [{:keys [events told]}] (= told (told-oracle events)))
+   :mutations [["a-cancel-is-ignored"
+                (fn [events]
+                  (assoc (told (vec (remove #(= :cancel (first %)) events))) :events events))]
+               ["a-cancel-closes-every-subscription"
+                (fn [events]
+                  (assoc (told (vec (drop (inc (or (last (keep-indexed
+                                                          (fn [i e] (when (= :cancel (first e)) i))
+                                                          events))
+                                                   -1))
+                                          events)))
+                         :events events))]
+               ["an-ungranted-listen-is-told"
+                (fn [events]
+                  (assoc (told (mapv (fn [[kind id]] (if (= :listen kind) [kind id true] [kind id]))
+                                     events))
+                         :events events))]]})
 
 (deftest with-nothing-registered-nobody-was-promised-and-nobody-is-told
   (let [[init ack & more] (run-script [initialize
