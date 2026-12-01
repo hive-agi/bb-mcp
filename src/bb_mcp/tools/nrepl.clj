@@ -219,6 +219,11 @@
 
 (def tool-spec
   {:name "clojure_eval"
+   ;; Sent on the MCP revisions that have the fields (proto/tool-definition).
+   ;; Evaluated code can do anything the target JVM can.
+   :title "Clojure eval"
+   :annotations {:readOnlyHint false :destructiveHint true
+                 :idempotentHint false :openWorldHint true}
    :description (str "Evaluate Clojure code on a shared nREPL server.
 
 Port resolution order, per call:

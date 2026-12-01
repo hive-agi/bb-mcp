@@ -11,12 +11,38 @@
 
 ;; MCP protocol revisions
 (def supported-revisions
-  "The revisions this server answers, newest first: `revisions/negotiate`
-   gives a client the one it asked for when it is listed here, else the first.
-   All are handshake (legacy) revisions. 2025-03-26 is left out: it obliges a
-   server to accept JSON-RPC batches, which `read-message` does not read.
-   2026-07-28 is left out: it has no initialize handshake."
-  ["2025-11-25" "2025-06-18" "2024-11-05"])
+  "The revisions this server answers, newest first. Two eras share the list
+   (see `revisions/era`):
+   - handshake (legacy) revisions are agreed once, by `initialize`:
+     `revisions/negotiate` gives a client the one it asked for when it is
+     listed here, else the first legacy one;
+   - 2026-07-28 (modern) has no handshake: a request names it in
+     `params._meta` and is answered on its own, whatever the session agreed.
+   2025-03-26 obliges a server to accept JSON-RPC batches; `read-message`
+   reads one, and `bb-mcp.core/run-server` answers it."
+  ["2026-07-28" "2025-11-25" "2025-06-18" "2025-03-26" "2024-11-05"])
+
+(def protocol-version-key
+  "The `params._meta` key a 2026-07-28 request carries its revision under."
+  "io.modelcontextprotocol/protocolVersion")
+
+(def server-info-key
+  "The `_meta` key a server/discover result carries the server's info under."
+  "io.modelcontextprotocol/serverInfo")
+
+(def subscription-id-key
+  "The `_meta` key that ties a message to a subscriptions/listen request."
+  "io.modelcontextprotocol/subscriptionId")
+
+(defn meta-value
+  "The value under the string `key` in a request's `_meta`, whether the
+   decoder kept its keys as strings or made them keywords; nil when absent or
+   when `meta` is not a map. Pure."
+  [meta key]
+  (when (map? meta)
+    (some (fn [[k v]]
+            (when (= key (if (keyword? k) (subs (str k) 1) k)) v))
+          meta)))
 
 (def protocol-version
   "The revision of a session that named none: an initialize without a
@@ -66,30 +92,91 @@
      {:name server-name :version server-version}
      instructions))))
 
+(defn discover-response
+  "The server/discover result (2026-07-28): the revisions this server
+   answers, its capabilities, and its instructions. It stands where the
+   initialize result stands in a handshake revision."
+  ([id] (discover-response id {} nil))
+  ([id extra-capabilities instructions]
+   (json-rpc-response
+    id
+    (assoc (results/discover-result
+            supported-revisions
+            (merge-with merge base-capabilities extra-capabilities)
+            {:instructions instructions})
+           :_meta {server-info-key {:name server-name :version server-version}}))))
+
+(defn tool-definition
+  "One tool spec as `revision`'s tools/list carries it. Pure.
+
+   Every revision has name, description and inputSchema. A spec may also
+   carry :title, :annotations (the ToolAnnotations hints) and :output-schema;
+   each is sent only on a revision whose schema defines the field, so an
+   older client never sees a key it does not know. A spec with :always-load?
+   true carries the client hint."
+  [revision {:keys [name description schema always-load? title annotations output-schema]}]
+  (cond-> {:name name :description description :inputSchema schema}
+    (and title (revisions/feature? revision :title)) (assoc :title title)
+    (and annotations (revisions/feature? revision :tool-annotations)) (assoc :annotations annotations)
+    (and output-schema (revisions/feature? revision :output-schema)) (assoc :outputSchema output-schema)
+    always-load? (assoc :_meta {"anthropic/alwaysLoad" true})))
+
 (defn tools-list-response
-  "tools/list result. A spec with :always-load? true carries the client hint."
+  "tools/list result: each spec shaped by `tool-definition`."
   ([id tools] (tools-list-response id tools protocol-version))
   ([id tools revision]
    (json-rpc-response
     id
-    (results/list-tools-result
-     revision
-     (mapv (fn [{:keys [name description schema always-load?]}]
-             (cond-> {:name name :description description :inputSchema schema}
-               always-load? (assoc :_meta {"anthropic/alwaysLoad" true})))
-           tools)))))
+    (results/list-tools-result revision (mapv #(tool-definition revision %) tools)))))
 
 (defn tool-call-response
+  "tools/call result: `result` as one text block. `structured`, when a tool
+   gave a structured value, rides beside it as structuredContent on a
+   revision that has the field (see `results/call-tool-result`); the text
+   block stays, so a client that reads only text loses nothing."
   ([id result is-error?] (tool-call-response id result is-error? protocol-version))
-  ([id result is-error? revision]
+  ([id result is-error? revision] (tool-call-response id result is-error? revision nil))
+  ([id result is-error? revision structured]
    (json-rpc-response
     id
     (results/call-tool-result revision
                               [{:type "text" :text (str result)}]
-                              {:error? is-error?}))))
+                              {:error? is-error? :structured structured}))))
 
-(defn resources-list-response [id resources]
-  (json-rpc-response id {:resources resources}))
+(defn- listed
+  "A list result `m` as `revision` carries it: 2026-07-28 marks every result
+   complete and every list cacheable; it is sent immediately stale (ttlMs 0)
+   and private, since a list may differ by caller."
+  [revision m]
+  (cond-> m
+    (= :modern (revisions/era revision))
+    (assoc :resultType "complete" :ttlMs 0 :cacheScope "private")))
+
+(defn resources-list-response
+  ([id resources] (resources-list-response id resources protocol-version))
+  ([id resources revision]
+   (json-rpc-response id (listed revision {:resources resources}))))
+
+(defn prompts-list-response
+  "prompts/list result. This server has no prompts."
+  ([id] (prompts-list-response id protocol-version))
+  ([id revision]
+   (json-rpc-response id (listed revision {:prompts []}))))
+
+(defn ping-response
+  "The ping result: an empty object."
+  [id]
+  (json-rpc-response id {}))
+
+(defn subscription-acknowledged
+  "The notification that opens the subscription a subscriptions/listen
+   request `id` asked for (2026-07-28). `granted` is the part of the
+   requested filter this server will send."
+  [id granted]
+  {:jsonrpc "2.0"
+   :method "notifications/subscriptions/acknowledged"
+   :params {:notifications granted
+            :_meta {subscription-id-key id}}})
 
 (defn resources-read-response
   "MCP resources/read result, shaped by propolis' revision-aware builder."
@@ -115,8 +202,9 @@
         (str sb)))))
 
 (defn read-message
-  "Read a JSON-RPC message from stdin.
-   Supports both newline-delimited JSON (Claude Code) and Content-Length format."
+  "Read a JSON-RPC message from stdin: a map, or a vector of maps for a
+   batch. Supports both newline-delimited JSON (Claude Code) and
+   Content-Length format."
   []
   (try
     (loop []
@@ -136,8 +224,10 @@
             ;; and the next message is not eaten.
             (hp/json-decode (read-body content-length)))
 
-          ;; Try to parse as JSON directly (newline-delimited format)
-          (str/starts-with? line "{")
+          ;; Try to parse as JSON directly (newline-delimited format). A line
+          ;; opening with `[` is a JSON-RPC batch (2025-03-26): it decodes to
+          ;; a vector of messages.
+          (or (str/starts-with? line "{") (str/starts-with? line "["))
           (hp/json-decode line)
 
           ;; Unexpected line - skip it
@@ -158,8 +248,8 @@
 
 (defprotocol Transport
   "Reads and writes JSON-RPC messages over a byte boundary."
-  (read-msg  [t]     "Read the next message map, or nil at end of input.")
-  (write-msg [t msg] "Write a message map."))
+  (read-msg  [t]     "Read the next message map (a vector of them for a batch), or nil at end of input.")
+  (write-msg [t msg] "Write a message map, or a vector of them as one batch."))
 
 (defrecord StdioTransport [out]
   Transport

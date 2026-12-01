@@ -17,6 +17,7 @@
             [bb-mcp.tools.always-load :as always-load]
             [bb-mcp.tools.route-map :as route-map]
             [propolis.core.errors :as errors]
+            [propolis.mcp.methods :as methods]
             [propolis.mcp.revisions :as revisions]
             [propolis.mcp.results :as results]))
 
@@ -328,6 +329,8 @@
 
 (defn- call-tool
   "Resolve, invoke, log, and build the tools/call response for `name`.
+   A tool whose outcome carries :structured (a structured value beside its
+   text :result) has it sent as structuredContent where the revision has it.
    `opts`: :revision shapes the result (default `proto/protocol-version`);
    :session-token is the token the call is made as (default this process's
    `instance-id`; see `call-session-token`)."
@@ -337,9 +340,9 @@
                             session-token instance-id}}]
    (let [t0 (System/currentTimeMillis)]
      (if-let [t (find-tool name)]
-       (let [{:keys [result error?]} (guarded-invoke t name arguments session-token)
+       (let [{:keys [result error? structured]} (guarded-invoke t name arguments session-token)
              result (piggyback/append (str result) (async/drain!))
-             response (proto/tool-call-response id result error? revision)]
+             response (proto/tool-call-response id result error? revision structured)]
          (log-tool-call name arguments response (- (System/currentTimeMillis) t0)
                         (caller-id (get-agent-id) session-token))
          response)
@@ -398,9 +401,30 @@
              {:revision (session-revision msg)
               :session-token (call-session-token (:_meta params))}))
 
-(defmethod handle-method "resources/list" [{:keys [id]}]
+(defmethod handle-method "ping" [{:keys [id]}]
+  (proto/ping-response id))
+
+(defmethod handle-method "server/discover"
+  [{:keys [id] :session/keys [capabilities]}]
+  ;; 2026-07-28's stand-in for initialize: the same capabilities and the same
+  ;; tool route map, with the revisions this server answers.
+  (proto/discover-response id (or capabilities {})
+                           (route-map/from-env (->> (get-tools) (remove tool/deprecated?) (map tool/tool-spec)))))
+
+(defmethod handle-method "subscriptions/listen" [{:keys [id]}]
+  ;; 2026-07-28 delivers list_changed and resource updates on a subscription
+  ;; a client opens with this request. This server's lists do not change
+  ;; (`proto/base-capabilities`), so whatever was asked for, nothing is
+  ;; granted: the acknowledgement names an empty set and the subscription
+  ;; stays open, silent, until input ends. Its result is only ever sent when
+  ;; a server closes a subscription, which this one never does.
+  (when (some? id)
+    (proto/subscription-acknowledged id {})))
+
+(defmethod handle-method "resources/list" [{:keys [id] :as msg}]
   (try
-    (proto/resources-list-response id (resources/list-resources resources/*source*))
+    (proto/resources-list-response id (resources/list-resources resources/*source*)
+                                   (session-revision msg))
     (catch Exception e
       (proto/json-rpc-error id :jsonrpc/internal-error (str "Resource source unavailable: " (ex-message e))))))
 
@@ -417,13 +441,51 @@
         (catch Exception e
           (proto/json-rpc-error id :jsonrpc/internal-error (str "Resource read failed: " (ex-message e))))))))
 
-(defmethod handle-method "prompts/list" [{:keys [id]}]
-  (proto/json-rpc-response id {:prompts []}))
+(defmethod handle-method "prompts/list" [{:keys [id] :as msg}]
+  (proto/prompts-list-response id (session-revision msg)))
+
+(defn- method-not-found [id method]
+  (when (some? id)
+    (proto/json-rpc-error id :jsonrpc/method-not-found (str "Method not found: " method))))
 
 (defmethod handle-method :default [{:keys [id method]}]
-  (if id
-    (proto/json-rpc-error id :jsonrpc/method-not-found (str "Method not found: " method))
-    nil)) ;; Ignore unknown notifications
+  (method-not-found id method)) ;; nil for an unknown notification: ignored
+
+;; 2026-07-28: no handshake, each request names its own revision
+
+(defn- request-revision
+  "The revision `msg` itself asks to be answered in, for a 2026-07-28
+   request: one naming a protocol version in its `params._meta`. nil for a
+   request that names none (a handshake-era one, answered in the session's
+   revision); an error value (-32022, naming the revisions served) for a
+   version this server does not answer that way. A handshake revision named
+   here is refused too: those are agreed by initialize."
+  [msg]
+  (when-let [requested (proto/meta-value (get-in msg [:params :_meta])
+                                         proto/protocol-version-key)]
+    (revisions/negotiate proto/supported-revisions :meta requested)))
+
+(defn- dropped-in?
+  "True when `method` is one the protocol defines but `revision` no longer
+   has (initialize and ping in 2026-07-28). A method the table does not know
+   is not dropped: it goes to `handle-method`, which answers for it."
+  [revision method]
+  (and (contains? methods/by-name method)
+       (not (contains? (methods/methods-in revision) method))))
+
+(defn handle-request
+  "Answer `msg` in the revision it belongs to: its own when it names one in
+   `params._meta` (2026-07-28, see `request-revision`), else its session's.
+   A request naming a revision this server does not answer gets the
+   unsupported-version error; a notification that does is dropped, since a
+   notification is never answered."
+  [{:keys [id method] :as msg}]
+  (let [agreed (request-revision msg)]
+    (cond
+      (nil? agreed) (handle-method msg)
+      (errors/error? agreed) (when (some? id) (errors/->jsonrpc id agreed))
+      (dropped-in? agreed method) (method-not-found id method)
+      :else (handle-method (assoc msg :session/revision agreed)))))
 
 ;; Main loop
 
@@ -456,7 +518,7 @@
   "Answer a request; exceptions become a JSON-RPC internal error."
   [msg]
   (try
-    (handle-method msg)
+    (handle-request msg)
     (catch Throwable t
       (binding [*out* *err*]
         (println (str "bb-mcp: " (:method msg) " failed: "
@@ -465,6 +527,20 @@
         (proto/json-rpc-error (:id msg) :jsonrpc/internal-error
                               (str "Internal error: " (.getName (class t))
                                    (when-let [m (ex-message t)] (str ": " m))))))))
+
+(defn- batch-answer
+  "What a JSON-RPC batch `msgs` is answered with: the responses to its
+   requests, in order, as one batch; nil when it held only notifications (a
+   batch of those is not answered); one invalid-request error for an empty
+   batch or an entry that is not a message. `in-session` puts the session on
+   each entry. A batch is answered inline and whole, as 2025-03-26 defines
+   it, so its calls do not run on the worker pool; an initialize inside one
+   is answered but does not open a session (that revision forbids it there)."
+  [in-session msgs]
+  (if (and (seq msgs) (every? map? msgs))
+    (not-empty (into [] (keep #(answer-safely (in-session %))) msgs))
+    (proto/json-rpc-error nil :jsonrpc/invalid-request
+                          "A batch must be a non-empty array of JSON-RPC messages")))
 
 (def ^:private default-workers
   "Concurrent `tools/call` workers. `BB_MCP_WORKERS` overrides it; 0 runs
@@ -514,7 +590,10 @@
    client asked for when `proto/supported-revisions` lists it, else the
    newest listed) and rides on every later message as `:session/revision`,
    so each result is shaped for it. Before any initialize it is
-   `proto/protocol-version`.
+   `proto/protocol-version`. A 2026-07-28 request has no handshake: it names
+   its revision itself and is answered in it, whatever the session agreed
+   (see `handle-request`), so one connection serves both eras. A JSON-RPC
+   batch (2025-03-26) is answered inline as one batch (see `batch-answer`).
 
    The session's Receptor is chosen when `initialize` arrives (via
    `:select-receptor`, a fn of the initialize request; default: from that
@@ -541,11 +620,15 @@
          (let [initialize? (= "initialize" (:method msg))
                r (if initialize? (open-session r select-receptor msg) r)
                revision (next-revision revision msg)
-               msg' (in-session r revision msg)]
+               msg' (if (map? msg) (in-session r revision msg) msg)]
            (cond
+             (sequential? msg)
+             (when-let [answer (batch-answer #(in-session r revision %) msg)]
+               (send answer))
+
              (and p (concurrent-call? msg))
              (inflight/submit! p (:id msg)
-                               #(handle-method msg')
+                               #(handle-request msg')
                                #(call-failed (:id msg) %)
                                send)
 

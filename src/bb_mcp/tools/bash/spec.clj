@@ -11,6 +11,12 @@
 
 (def tool-spec
   {:name "bash"
+   ;; Sent on the MCP revisions that have the fields (proto/tool-definition).
+   ;; The hints say what a shell is: it can change and delete anything, and
+   ;; it reaches the network.
+   :title "Bash"
+   :annotations {:readOnlyHint false :destructiveHint true
+                 :idempotentHint false :openWorldHint true}
    :description "Execute bash shell commands on the host system.
 
 Examples:
