@@ -1,0 +1,12 @@
+{:another-stays
+ {:events [[:listen 1 true] [:listen 2 true] [:cancel 1]], :told [2]},
+ :cancel-before-listen
+ {:events [[:cancel 1] [:listen 1 true]], :told [1]},
+ :cancel-of-a-stranger
+ {:events [[:listen 1 true] [:cancel 3]], :told [1]},
+ :cancelled {:events [[:listen 1 true] [:cancel 1]], :told []},
+ :listen-again
+ {:events [[:listen 1 true] [:cancel 1] [:listen 1 true]], :told [1]},
+ :nobody {:events [], :told []},
+ :one-granted {:events [[:listen 1 true]], :told [1]},
+ :one-not-granted {:events [[:listen 1 false]], :told []}}

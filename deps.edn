@@ -10,7 +10,13 @@
   ;; src/ requires must be listed here too. Keep the versions equal to bb.edn.
   :cljw {:extra-deps {io.github.hive-agi/propolis {:mvn/version "0.1.3"}}}
 
-;; :build — tools.build entrypoint (clojure -T:build <task>). Canonical hive
+  ;; :cljw-test: test/ and the test libraries, joined to :cljw by `bb test:cljw`
+  ;; (scripts/test-cljw.sh: cljw -A:cljw:cljw-test -m bb-mcp.cljw-suite <suite>).
+  ;; Keep hive-test equal to bb.edn.
+  :cljw-test {:extra-paths ["test"]
+              :extra-deps {io.github.hive-agi/hive-test {:mvn/version "0.5.2"}}}
+
+  ;; :build — tools.build entrypoint (clojure -T:build <task>). Canonical hive
   ;; build: jar / jar-aot / install / bump / verify-license / deploy.
   :build {:deps {io.github.hive-agi/hive-build {:mvn/version "0.3.3"}}
           :ns-default hive-build.api}}}

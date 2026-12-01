@@ -4,6 +4,7 @@
    shows, and the nREPL port is the configured one."
   (:require [bb-mcp.core :as core]
             [bb-mcp.resources :as resources]
+            [bb-mcp.stub-ns :as stub-ns]
             [bb-mcp.tools.nrepl :as nrepl]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -190,8 +191,8 @@
               (fn [_ uri] (swap! reads conj uri) (str "body of " uri)))
       (f reads)
       (finally
-        (remove-ns contract-ns)
-        (remove-ns host-ns)))))
+        (stub-ns/forget! contract-ns)
+        (stub-ns/forget! host-ns)))))
 
 (defn read-through-host
   "Subject: resources/list then resources/read of `uri`, through the real
@@ -296,11 +297,14 @@
                                           {:eval-fn host :port-fn (constantly 7999)})))
       (is (= 7999 (:port (last @seen)))))
     (testing "the default source is the hive host port"
-      (with-redefs [nrepl/hive-port (constantly 4242)
-                    nrepl/eval-code host]
-        (is (= [] (resources/list-resources resources/*source*)))
-        (is (nil? (resources/read-resource resources/*source* "workflow://demo"))))
-      (is (= [4242 4242] (mapv :port (rest @seen)))))
+      (if stub-ns/missing-namespace-is-file-not-found?
+        (do (with-redefs [nrepl/hive-port (constantly 4242)
+                          nrepl/eval-code host]
+              (is (= [] (resources/list-resources resources/*source*)))
+              (is (nil? (resources/read-resource resources/*source* "workflow://demo"))))
+            (is (= [4242 4242] (mapv :port (rest @seen)))))
+        (stub-ns/without-jvm-missing-namespace
+         "the-adapter-port-is-the-configured-one: the default source against a legacy host")))
     (testing "an unreachable host is an error, not an empty answer"
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Resource source unavailable"
                             (#'resources/hive-eval '(vector)

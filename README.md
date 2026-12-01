@@ -108,7 +108,8 @@ With bb-mcp:
 1. It looks for a cljw binary in `CLJW_BIN`, then config.edn
    `:runtimes :cljw :binary`, then every `cljw` on PATH, and takes the first one
    that provides `cljw.net/connect` (the TCP client the nREPL connection uses).
-2. It runs `cljw -cp src -m bb-mcp.core`.
+2. It runs `cljw -A:cljw -m bb-mcp.core` (the `:cljw` alias of `deps.edn`
+   carries the library dependencies).
 3. With no usable cljw it falls back to `bb -m bb-mcp.core`, unless you asked
    for cljw explicitly via `CLJW_BIN` or babashka is missing (then it exits 3).
 
@@ -126,8 +127,14 @@ What differs on cljw:
 | `bash` tool | runs **inside hive-mcp**: cljw has no subprocess, so the command goes over the nREPL socket the head already holds. `tools/list` is the same on both, but on cljw `bash` needs the backend up. | runs locally in the head |
 | Release notice | a detached `bb bb-mcp notice` beside the server (it needs `git ls-remote`) | in process |
 | `bb-mcp setup`, `bb test`, `bb doctor` | run on bb | run on bb |
+| Test suites | `bb test:cljw` runs them on cljw, one process per suite | `bb test` |
 
 So babashka stays a prerequisite even when every head runs on cljw.
+
+`bb test:cljw` (`scripts/test-cljw.sh`) names every suite it does not run:
+the suites whose subject is a babashka primitive are skipped by name, and a
+portable suite that cljw cannot load fails the run. CI runs it beside
+`bb test` on every push to `staging` and `main`.
 
 ## Prerequisites
 
@@ -273,6 +280,7 @@ client's cwd, and the nREPL port is resolved in this order:
 | `BB_MCP_TOOL_SCHEMA` | `compact` advertises each tool's core parameters and still accepts the rest (per-command params on demand via `command='carto describe' of='<cmd>'`); `full` advertises every tool parameter | `compact` |
 | `BB_MCP_NO_UPDATE_CHECK` | `1` turns off the startup release notice (see [Updates](#updates)) | off |
 | `BB_MCP_EXTENSIONS` | Comma-separated `ns/init-fn` names, each called once before the server reads its first message (see [Extensions](#extensions)) | unset |
+| `BB_MCP_VERSION` | Version answered as `serverInfo.version` in `initialize` and `server/discover` | resolved by `start-bb-mcp.sh`: the newest release tag the checkout contains, with `+dev.g<sha>` when its files differ from that release; without the launcher, the `VERSION` file |
 | `CLJW_BIN` | cljw binary for the cljw runtime | config.edn `:runtimes :cljw :binary`, then `cljw` on PATH |
 
 Set these in the client's server entry only when you need a non-default
@@ -337,14 +345,24 @@ revision. Details:
 - `subscriptions/listen` (`2026-07-28`) is acknowledged. `toolsListChanged`
   is granted only when an [extension](#extensions) has registered a tool
   source; nothing else is ever granted, because prompts and resources do not
-  change.
+  change. A `notifications/cancelled` naming the listen request closes the
+  subscription: nothing more is sent on it.
 - A tool definition carries `title`, `annotations` and `outputSchema` only
   on the revisions that define each field, and only for a tool that declares
   it. The native tools declare a title and hints; a forwarded tool carries
   whatever hive-mcp declares for it.
 - A tool result is one text block. A tool whose outcome carries a structured
   value also gets `structuredContent` beside the text, on `2025-06-18` and
-  later. No forwarded tool does that yet, so today every result is text.
+  later. A forwarded tool gets it when hive-mcp declares an `outputSchema`
+  for the tool and its handler returns a `structuredContent`. The piggyback
+  blocks (`HIVEMIND`, `MEMORY`, `TOOLRESULT`) always stay in the text block,
+  never in the structured value.
+
+`2026-07-28` is checked against the official Python SDK client:
+`scripts/live-modern-check.sh` runs it in its default `auto` mode against
+this checkout and prints the negotiated revision, the server version, the
+tool count, one `bash` call and the `subscriptions/listen` acknowledgement.
+It needs `uv` and a running hive-mcp.
 
 ### Extensions
 
@@ -497,8 +515,12 @@ no static copy of them here.
 ## Development
 
 ```bash
-# Run tests
+# Run tests on babashka
 bb test
+
+# Run the same suites on cljw, one process per suite (or name some suites)
+bb test:cljw
+bb test:cljw bb-mcp.core-test
 
 # Start an nREPL server for development
 bb nrepl-server

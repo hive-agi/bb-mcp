@@ -1,0 +1,7 @@
+{:all-passed {:verdicts [:passed :passed], :green? true},
+ :nothing-ran {:verdicts [], :green? true},
+ :one-failed {:verdicts [:passed :failed :passed], :green? false},
+ :one-unloadable {:verdicts [:passed :unloadable], :green? false},
+ :only-skipped {:verdicts [:skipped], :green? true},
+ :passed-and-skipped
+ {:verdicts [:passed :skipped :skipped], :green? true}}

@@ -1,0 +1,46 @@
+{:a-map-that-is-not-a-host-answer
+ {:parsed {:count 2},
+  :error? false,
+  :structured? true,
+  :returned {:result {:count 2}, :error? false}},
+ :an-error-string
+ {:parsed "nREPL connection failed: Read timed out",
+  :error? true,
+  :structured? true,
+  :returned
+  {:result "nREPL connection failed: Read timed out", :error? true}},
+ :structured-for-a-schema-tool
+ {:parsed
+  #:bb-mcp.forward{:text "{\"count\":2}", :structured {:count 2}},
+  :error? false,
+  :structured? true,
+  :returned
+  {:result "{\"count\":2}", :error? false, :structured {:count 2}}},
+ :structured-on-a-failed-call
+ {:parsed #:bb-mcp.forward{:text "boom", :structured {:count 2}},
+  :error? true,
+  :structured? true,
+  :returned {:result "boom", :error? true}},
+ :structured-without-a-schema
+ {:parsed
+  #:bb-mcp.forward{:text "{\"count\":2}", :structured {:count 2}},
+  :error? false,
+  :structured? false,
+  :returned {:result "{\"count\":2}", :error? false}},
+ :text-only
+ {:parsed "done",
+  :error? false,
+  :structured? false,
+  :returned {:result "done", :error? false}},
+ :text-only-for-a-schema-tool
+ {:parsed "done",
+  :error? false,
+  :structured? true,
+  :returned {:result "done", :error? false}},
+ :text-with-piggyback
+ {:parsed "done\n\n---HIVEMIND---\n[]\n---/HIVEMIND---",
+  :error? false,
+  :structured? true,
+  :returned
+  {:result "done\n\n---HIVEMIND---\n[]\n---/HIVEMIND---",
+   :error? false}}}

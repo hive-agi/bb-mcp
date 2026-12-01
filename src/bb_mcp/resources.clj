@@ -23,13 +23,21 @@
   "The only URI schemes this server lists or reads."
   ["workflow://" "verb://"])
 
-(def ^:private segment
-  "Regex for one path segment: visible ASCII only, with no percent sign (so
-   no encoding, single or double), backslash or slash, and not made of dots
+(def ^:private path
+  "Regex for the path after the scheme: one or more segments joined by
+   single slashes. A segment is visible ASCII with no percent sign (so no
+   encoding, single or double), backslash or slash, and is not made of dots
    alone (so no current or parent segment). Dots inside a name are fine.
-   The character run is possessive: it never backtracks, and since it cannot
-   consume a slash, giving characters back could never make a match."
-  "(?!\\.++(?:/|\\z))[!-~&&[^%\\\\/]]++")
+
+   Written as lookaheads over one character run, with no repeated group, no
+   possessive quantifier, no class intersection and no class range with an
+   escaped endpoint, so that babashka, the JVM and cljw all compile it
+   and none of them recurses per segment."
+  (str "(?!/)"                        ; the first segment is not empty
+       "(?!.*//)"                     ; no segment is empty
+       "(?!.*/\\z)"                   ; the last segment is not empty
+       "(?!(?:.*/)?\\.+(?:/|\\z))"    ; no segment is made of dots alone
+       "[!-$&-Z\\[\\]^-~]+"))         ; visible ASCII except % and backslash
 
 (def max-uri-length
   "The longest URI this server lists or reads, in characters. Checked before
@@ -39,18 +47,11 @@
 
 (def uri-pattern
   "The whole policy as one regex string, shared by `allowed-uri?` and
-   `uri-policy-form`: a scheme from `schemes`, then one or more `segment`s
-   joined by single slashes. An allowlist: whatever it does not describe
-   (an empty or absolute path, whitespace, control or non-ASCII characters)
-   is refused.
-
-   Every repetition is possessive (`++`, `*+`). A greedy `(?:/segment)*`
-   makes java.util.regex recurse once per segment, so a URI of some tens of
-   thousands of segments overflowed the stack. Possessive repetition loops
-   instead, and is equivalent here: what follows the group is the end of
-   input, which a returned segment could never reach."
+   `uri-policy-form`: a scheme from `schemes`, then `path`. An allowlist:
+   whatever it does not describe (an empty or absolute path, whitespace,
+   control or non-ASCII characters) is refused."
   (str "(?:" (str/join "|" (map #(java.util.regex.Pattern/quote %) schemes)) ")"
-       segment "(?:/" segment ")*+"))
+       path))
 
 (defn allowed-uri?
   "True when `uri` is a string of at most `max-uri-length` characters that
@@ -64,8 +65,8 @@
 (def uri-policy-form
   "`allowed-uri?` as a form the host evaluates, so the JVM applies the same
    policy to what its addons declare. It carries the same `max-uri-length`
-   and the same possessive `uri-pattern` string; the policy test holds the
-   two verdicts equal."
+   and the same `uri-pattern` string; the policy test holds the two
+   verdicts equal."
   `(fn [uri#]
      (and (string? uri#)
           (<= (count uri#) ~max-uri-length)
