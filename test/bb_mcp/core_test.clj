@@ -250,3 +250,62 @@
                                           :params {:uri "workflow://missing"}}))]
       (is (= -32002 (get-in response [:error :code])))
       (is (= "Resource not found: workflow://missing" (get-in response [:error :message]))))))
+
+;; protocol revision: agreed by initialize, carried through the session
+
+(defn- initialize-with
+  "An initialize request asking for protocol `version`."
+  [version]
+  {:jsonrpc "2.0" :id 1 :method "initialize" :params {:protocolVersion version}})
+
+(defn- answered-version [request]
+  (get-in (core/handle-method request) [:result :protocolVersion]))
+
+(deftest initialize-answers-the-revision-the-client-asked-for
+  (doseq [revision proto/supported-revisions]
+    (testing revision
+      (is (= revision (answered-version (initialize-with revision)))))))
+
+(deftest initialize-answers-the-newest-revision-for-one-it-does-not-serve
+  (doseq [requested ["2025-03-26" "2026-07-28" "1999-01-01"]]
+    (testing requested
+      (is (= (first proto/supported-revisions)
+             (answered-version (initialize-with requested)))))))
+
+(deftest initialize-without-a-version-answers-the-default
+  (is (= proto/protocol-version
+         (answered-version {:jsonrpc "2.0" :id 1 :method "initialize"}))))
+
+(deftest supported-revisions-are-newest-first-and-all-handshake-revisions
+  (is (= (reverse (sort proto/supported-revisions)) proto/supported-revisions))
+  (is (some #{proto/protocol-version} proto/supported-revisions))
+  (is (every? #(m/validate (mcp-schema/schema-for :initialize-result %)
+                           (:result (proto/initialize-response 1 {} nil %)))
+              proto/supported-revisions)))
+
+(deftest the-agreed-revision-rides-on-every-later-message
+  (defmethod core/handle-method "test/revision" [{:keys [id] :session/keys [revision]}]
+    (proto/json-rpc-response id {:revision revision}))
+  (try
+    (let [out (run-messages [{:jsonrpc "2.0" :id 1 :method "test/revision"}
+                             (assoc (initialize-with "2025-06-18") :id 2)
+                             {:jsonrpc "2.0" :id 3 :method "test/revision"}])]
+      (is (= [1 2 3] (mapv :id out)))
+      (is (= proto/protocol-version (get-in (nth out 0) [:result :revision]))
+          "before any initialize: the default")
+      (is (= "2025-06-18" (get-in (nth out 1) [:result :protocolVersion])))
+      (is (= "2025-06-18" (get-in (nth out 2) [:result :revision]))
+          "after it: the agreed one"))
+    (finally (remove-method core/handle-method "test/revision"))))
+
+(deftest wire-results-conform-on-every-supported-revision
+  (doseq [revision proto/supported-revisions]
+    (testing revision
+      (is (m/validate (mcp-schema/schema-for :list-tools-result revision)
+                      (:result (proto/tools-list-response
+                                2 [{:name "echo"
+                                    :description "Echo input"
+                                    :schema {:type "object" :properties {}}}]
+                                revision))))
+      (is (m/validate (mcp-schema/schema-for :call-tool-result revision)
+                      (:result (proto/tool-call-response 3 "hello" false revision)))))))
