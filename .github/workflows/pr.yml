@@ -1,0 +1,29 @@
+name: pr
+
+# Pull-request check. The steps are defined once, in the composite action
+# hive-agi/hive-build .github/actions/pr-ci on github.com; this file only
+# calls it. Bump the pinned commit, never copy the steps here.
+
+on:
+  pull_request:
+    branches: [staging, main]
+  workflow_dispatch:
+
+concurrency:
+  group: pr-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hive-agi/hive-build/.github/actions/pr-ci@663e223e3823dbedd03c5d709b826fcec4b6378e
+        with:
+          java-version: '25'
+          maven-username: ${{ secrets.MAVEN_USERNAME }}
+          maven-token: ${{ secrets.MAVEN_TOKEN }}
