@@ -81,6 +81,24 @@
     (let [handler (#'dynamic/make-forwarding-handler "test_tool" {})]
       (is (fn? handler) "Should return a function"))))
 
+(deftest tool-timeout-ms-grace-over-a-named-timeout
+  (let [call #'dynamic/tool-timeout-ms
+        grace (ns-resolve 'bb-mcp.tools.hive.dynamic 'read-grace-ms)]
+    (testing "the grace is a named def with a docstring"
+      (is (some? grace) "read-grace-ms exists")
+      (is (string? (:doc (meta grace))) "it documents why")
+      (is (number? (var-get grace)) "the grace is a number of ms")
+      (is (pos? (var-get grace)) "the grace is positive"))
+    (testing "a call that names timeout_ms reads past the handler's own wait"
+      (is (= (+ 60000 (var-get grace)) (call "swarm" 60000)))
+      (is (= (+ 100000 (var-get grace)) (call "ss" 100000)))
+      (is (> (call "swarm" 60000) 60000)
+          "the nREPL read outlives the handler's wait at timeout_ms"))
+    (testing "no timeout_ms keeps the ten-minute default"
+      (is (= 600000 (call "plain_tool" nil)))
+      (is (= 600000 (call "delegate" nil)))
+      (is (= 600000 (call "swarm_dispatch" nil))))))
+
 ;; =============================================================================
 ;; Structured results of forwarded tools (no hive-mcp required)
 ;; =============================================================================

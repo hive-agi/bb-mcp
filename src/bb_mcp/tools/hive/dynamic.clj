@@ -104,14 +104,25 @@
   #{"dispatch_drone_wave" "dispatch_validated_wave" "delegate"
     "delegate_drone" "swarm_dispatch"})
 
+(def ^:private read-grace-ms
+  "Headroom added to a call's own `timeout_ms` for the nREPL read deadline.
+   A hive handler that waits its full `timeout_ms` (swarm collect, ss wait)
+   answers right at that deadline; a socket read that ends at the same moment
+   wins the race and reports \"Read timed out\" instead of the handler's answer.
+   The read is held this much longer, so the handler's answer always arrives."
+  15000)
+
 (defn- tool-timeout-ms
   "Determine appropriate timeout for a tool based on its name.
-   Long-running tools (waves, delegation) get 10 minutes.
-   Other tools use the caller-specified timeout or the global default.
+   A call that names `timeout_ms` gets that long plus `read-grace-ms`, so its
+   nREPL read outlives the handler's own wait at `timeout_ms`.
+   Long-running tools (waves, delegation) and every call without a
+   `timeout_ms` get 10 minutes.
 
    CLARITY-I: Inputs are guarded — match timeout to expected execution time."
   [tool-name explicit-timeout-ms]
-  (or explicit-timeout-ms
+  (or (when (number? explicit-timeout-ms)
+        (+ (long explicit-timeout-ms) read-grace-ms))
       (when (contains? long-running-tool-patterns tool-name)
         600000)
       600000))
