@@ -18,6 +18,7 @@
             [bb-mcp.inflight :as inflight]
             [bb-mcp.tools.always-load :as always-load]
             [bb-mcp.tools.route-map :as route-map]
+            [bb-mcp.prompts :as prompts]
             [propolis.core.errors :as errors]
             [propolis.mcp.methods :as methods]
             [propolis.mcp.revisions :as revisions]
@@ -533,7 +534,13 @@
           (proto/json-rpc-error id :jsonrpc/internal-error (str "Resource read failed: " (ex-message e))))))))
 
 (defmethod handle-method "prompts/list" [{:keys [id] :as msg}]
-  (proto/prompts-list-response id (session-revision msg)))
+  (proto/prompts-list-response id (prompts/descriptors) (session-revision msg)))
+
+(defmethod handle-method "prompts/get" [{:keys [id params] :as msg}]
+  (let [rendered (prompts/render (:name params) (:arguments params))]
+    (if (:error rendered)
+      (proto/json-rpc-error id :jsonrpc/invalid-params (:message rendered) (:data rendered))
+      (proto/prompt-get-response id rendered (session-revision msg)))))
 
 (defn- method-not-found [id method]
   (when (some? id)

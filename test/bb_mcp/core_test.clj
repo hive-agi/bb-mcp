@@ -4,6 +4,7 @@
             [bb-mcp.core :as core]
             [bb-mcp.tool :as tool]
             [bb-mcp.protocol :as proto]
+            [bb-mcp.prompts :as prompts]
             [bb-mcp.resources :as resources]
             [bb-mcp.sense.receptor :as receptor]
             [malli.core :as m]
@@ -131,7 +132,7 @@
 
 (deftest dispatch-default-test
   (testing "known method dispatches; an id-less unknown notification is ignored"
-    (is (= (proto/json-rpc-response 3 {:prompts []})
+    (is (= (proto/json-rpc-response 3 {:prompts (prompts/descriptors)})
            (core/handle-method {:method "prompts/list" :id 3})))
     (is (nil? (core/handle-method {:method "whatever"})))))
 
@@ -153,7 +154,7 @@
         (is (= 2 (count sent)))
         (is (= (proto/initialize-response 1) (update init :result dissoc :instructions)))
         (is (string? (get-in init [:result :instructions])) "the tool route map rides on initialize")
-        (is (= (proto/json-rpc-response 2 {:prompts []}) prompts))))))
+        (is (= (proto/json-rpc-response 2 {:prompts (prompts/descriptors)}) prompts))))))
 
 (defn- run-messages
   "Drive run-server over `msgs` in memory; the responses it wrote."
@@ -183,7 +184,7 @@
           (is (= 2 (count out)) "one error for the request, none for the notification")
           (is (= 1 (:id (first out))))
           (is (= -32603 (get-in (first out) [:error :code])))
-          (is (= (proto/json-rpc-response 2 {:prompts []}) (second out))
+          (is (= (proto/json-rpc-response 2 {:prompts (prompts/descriptors)}) (second out))
               "the next request is still answered"))
         (finally (remove-method core/handle-method "test/explode"))))))
 
@@ -193,7 +194,7 @@
                             {:jsonrpc "2.0" :id 2 :method "prompts/list"}])]
     (is (= [1 2] (mapv :id out)))
     (is (= -32002 (get-in (first out) [:error :code])) "refused before the host, as not found")
-    (is (= (proto/json-rpc-response 2 {:prompts []}) (second out)))))
+    (is (= (proto/json-rpc-response 2 {:prompts (prompts/descriptors)}) (second out)))))
 
 (deftest stdio-transport-roundtrip-test
   (testing "StdioTransport reads a newline-delimited message and writes JSON + newline"
@@ -478,7 +479,7 @@
                  [:result :resultType]))))
 
 (deftest a-handshake-request-carries-no-modern-fields
-  (is (= {:prompts []}
+  (is (= {:prompts (prompts/descriptors)}
          (:result (core/handle-request {:jsonrpc "2.0" :id 1 :method "prompts/list"})))))
 
 (deftest a-version-this-server-does-not-answer-per-request-is-refused
@@ -548,7 +549,7 @@
                             {:jsonrpc "2.0" :id 2 :method "prompts/list"}]
                            {:jsonrpc "2.0" :id 3 :method "ping"}])]
     (is (= [[(proto/json-rpc-response 1 {})
-             (proto/json-rpc-response 2 {:prompts []})]
+             (proto/json-rpc-response 2 {:prompts (prompts/descriptors)})]
             (proto/json-rpc-response 3 {})]
            out))))
 

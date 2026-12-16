@@ -24,6 +24,7 @@
             [bb-mcp.tools.always-load-test]
             [bb-mcp.tools.nrepl-test]
             [bb-mcp.protocol-test]
+            [bb-mcp.prompts-test]
             [bb-mcp.hive-port-test]
             [bb-mcp.tools.route-map-test]
             [bb-mcp.tool-sources-test]

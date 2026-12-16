@@ -364,6 +364,42 @@ this checkout and prints the negotiated revision, the server version, the
 tool count, one `bash` call and the `subscriptions/listen` acknowledgement.
 It needs `uv` and a running hive-mcp.
 
+### Prompts and instructions
+
+The server advertises `capabilities.prompts` (`listChanged: false`) and
+offers three MCP prompts, which most clients show as slash commands. Each is
+short and points at the hive skills (`skill://hive-getting-started`, the MCP
+skills extension) for the longer form:
+
+| Prompt | Arguments | What it does |
+|--------|-----------|--------------|
+| `hive-start` | none | First-run tour: what hive is, then literal calls: `project command="config doctor"`, `project command="workflow catchup" directory=<repo>`, `memory command="search"`, `memory command="add"`, `project command="kanban list"`, closing with `project command="workflow wrap"`. |
+| `hive-catchup` | `directory` (optional) | Calls `project command="workflow catchup" directory=<repo>` on the repo named, or says to name it. |
+| `hive-wrap` | none | Calls `project command="workflow wrap"` after the work is committed and the kanban card is in review. |
+
+Every prompt ends with the longer form, in two forms: the SEP-2640 skill URI
+`skill://hive-getting-started/SKILL.md` for a client that serves skills, and a
+`memory command="search" query="getting started"` fallback that works on a
+server serving none (bb-mcp serves no `skill://` resources itself).
+
+`prompts/list` returns their descriptors (`name`, `description`, `arguments`);
+`prompts/get` renders one to a single `user`-role text message. The catalogue
+is data in `bb-mcp.prompts`. An unknown prompt name is a `-32602`
+invalid-params error naming the known prompts, and a missing required argument
+is refused the same way. `prompts/list` carries the `2026-07-28` list fields
+(`resultType`, `ttlMs`, `cacheScope`) on that revision; `prompts/get` carries
+`resultType` only, because `GetPromptResult` is a `Result`, not a
+`CacheableResult`.
+
+The `instructions` field (the first text a new agent reads) opens with a short
+preamble before the per-tool route map: ask the user to run the prompt
+`/hive-start` (MCP prompts are user-invoked, so an agent cannot run one
+itself), or call `project command="workflow catchup" directory=<repo>`;
+tool schemas are deferred in some clients, so load one before calling it;
+`project command="config doctor"` checks the machine and
+`project command="workflow wrap"` closes the session. `BB_MCP_INSTRUCTIONS=off`
+turns the whole instructions field off, preamble included.
+
 ### Extensions
 
 An extension adds tools to a head without changing bb-mcp. Set
