@@ -43,20 +43,28 @@
           (is (= "text" (get-in m [:content :type])))
           (is (not (str/blank? (get-in m [:content :text]))))
           (is (<= (count (get-in m [:content :text])) prompts/max-text-chars)
-              "a prompt stays short and points at the skills"))
-        (is (str/includes? (get-in result [:messages 0 :content :text]) "skill://")
-            "every prompt names the skill for the longer form")))))
+              "a prompt stays short and points at the longer form"))
+        (testing "every prompt carries the SEP-2640 skill URI and a fallback that works today"
+          (let [text (get-in result [:messages 0 :content :text])]
+            (is (str/includes? text "skill://hive-getting-started/SKILL.md"))
+            (is (str/includes? text "memory command=\"search\" query=\"getting started\"")
+                "a server that serves no skills still answers the hint")))))))
 
 (deftest hive-start-names-the-way-in
   (let [text (get-in (core/handle-method {:method "prompts/get" :id 1
                                           :params {:name "hive-start"}})
                      [:result :messages 0 :content :text])]
-    (is (str/includes? text "workflow catchup"))
-    (is (str/includes? text "config doctor"))
-    (is (str/includes? text "workflow wrap"))
-    (is (str/includes? text "kanban"))
-    (is (str/includes? text "memory")
-        "the tour names the three verbs a session runs on")))
+    (testing "each step is the literal tool call it is, not a bare verb"
+      (is (str/includes? text "project command=\"config doctor\""))
+      (is (str/includes? text "project command=\"workflow catchup\" directory=<repo>"))
+      (is (str/includes? text "memory command=\"search\" query=\"<topic>\""))
+      (is (str/includes? text "memory command=\"add\""))
+      (is (str/includes? text "project command=\"kanban list\""))
+      (is (str/includes? text "project command=\"workflow wrap\"")))
+    (testing "no runtime jargon: the reader does not care which head answered"
+      (is (not (str/includes? text "bb-mcp")))
+      (is (not (str/includes? text "head"))))
+    (is (str/includes? text "`command=\"help\"`") "the tour says how to discover a tool's verbs")))
 
 (deftest hive-catchup-takes-a-directory
   (testing "no argument: the tour names a placeholder repo"
@@ -111,7 +119,12 @@
         (is (= (mapv :name (prompts/descriptors)) (mapv :name (:prompts listed))))
         (is (= ["user"] (mapv :role (:messages got))))
         (is (= (when modern? "complete") (:resultType listed)))
-        (is (= (when modern? "complete") (:resultType got)))))))
+        (is (= (when modern? "complete") (:resultType got)))
+        (testing "a cacheable LIST carries ttlMs/cacheScope; a prompt result does not"
+          (is (= (when modern? 0) (:ttlMs listed)))
+          (is (= (when modern? "private") (:cacheScope listed)))
+          (is (not (contains? got :ttlMs)) "GetPromptResult is a Result, not a CacheableResult")
+          (is (not (contains? got :cacheScope))))))))
 
 (deftest a-modern-prompts-request-is-answered-in-its-revision
   (let [result (:result (core/handle-request
@@ -153,7 +166,11 @@
   (let [text (route-map/instructions [{:name "cloak" :description "Sealing."}])]
     (is (str/starts-with? text route-map/preamble)
         "the instructions are the first text a new agent reads: they say how to begin")
-    (is (str/includes? text "hive-start"))
+    (testing "a prompt is user-invoked: the preamble asks for /hive-start, it does not run it"
+      (is (str/includes? text "Ask the user to run the prompt /hive-start"))
+      (is (str/includes? text "MCP prompts are user-invoked"))
+      (is (not (str/includes? text "prompts/get"))
+          "the agent is never told to call prompts/get itself"))
     (is (str/includes? text "workflow catchup"))
     (is (str/includes? text "ToolSearch")
         "and that schemas may be deferred")

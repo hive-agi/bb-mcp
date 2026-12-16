@@ -23,11 +23,13 @@
    the per-tool map. The instructions field is the first text a new agent
    reads, and a client that defers tool schemas shows only this text until a
    schema is loaded, so the way in is said here, not left to be guessed."
-  (str "New here? Run the prompt hive-start (prompts/get name=\"hive-start\"), "
-       "or call project command=\"workflow catchup\" directory=<repo>.\n"
+  (str "New here? Ask the user to run the prompt /hive-start (MCP prompts are "
+       "user-invoked), or call project command=\"workflow catchup\" directory=<repo> "
+       "yourself.\n"
        "Tools are deferred in some clients: load a tool's schema before calling it "
        "(Claude Code: ToolSearch \"select:mcp__<server>__<tool>\").\n"
-       "Check the machine with config doctor; close a session with workflow wrap."))
+       "Check the machine with project command=\"config doctor\"; close a session with "
+       "project command=\"workflow wrap\"."))
 
 (def header
   "The paragraph before the per-tool lines."

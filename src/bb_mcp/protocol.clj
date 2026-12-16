@@ -161,14 +161,22 @@
                               [{:type "text" :text (str result)}]
                               {:error? is-error? :structured structured}))))
 
+(defn- complete
+  "A result `m` as `revision` carries it: 2026-07-28 marks every result
+   complete, and nothing more (a prompt's messages are not a cacheable list)."
+  [revision m]
+  (cond-> m
+    (= :modern (revisions/era revision))
+    (assoc :resultType "complete")))
+
 (defn- listed
   "A list result `m` as `revision` carries it: 2026-07-28 marks every result
    complete and every list cacheable; it is sent immediately stale (ttlMs 0)
    and private, since a list may differ by caller."
   [revision m]
-  (cond-> m
+  (cond-> (complete revision m)
     (= :modern (revisions/era revision))
-    (assoc :resultType "complete" :ttlMs 0 :cacheScope "private")))
+    (assoc :ttlMs 0 :cacheScope "private")))
 
 (defn resources-list-response
   ([id resources] (resources-list-response id resources protocol-version))
@@ -184,14 +192,17 @@
    (json-rpc-response id (listed revision {:prompts (vec prompts)}))))
 
 (defn prompt-get-response
-  "prompts/get result: the description and the messages a prompt renders to."
+  "prompts/get result: the description and the messages a prompt renders to.
+
+   GetPromptResult is a Result, not a CacheableResult (2026-07-28 schema.ts):
+   it carries `resultType` there and no `ttlMs`/`cacheScope`."
   ([id result] (prompt-get-response id result protocol-version))
   ([id {:keys [description messages]} revision]
    (json-rpc-response
     id
-    (listed revision
-            (cond-> {:messages (vec messages)}
-              description (assoc :description description))))))
+    (complete revision
+              (cond-> {:messages (vec messages)}
+                description (assoc :description description))))))
 
 (defn ping-response
   "The ping result: an empty object."

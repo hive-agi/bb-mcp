@@ -13,9 +13,12 @@
   (:require [clojure.string :as str]))
 
 (def skill-hint
-  "Where a prompt sends a reader who wants the longer form. The skill pack
-   ships the same guidance under the names in `skills`."
-  "If your client serves MCP skills, read skill://hive-getting-started instead of guessing.")
+  "Where a prompt sends a reader who wants the longer form, in two forms: the
+   SEP-2640 skill URI (skill://<path>/SKILL.md) for a client that serves
+   skills, and a `memory search` fallback that works on a server serving none."
+  (str "Longer form: if your client lists skills, open hive-getting-started "
+       "(skill://hive-getting-started/SKILL.md); otherwise call "
+       "memory command=\"search\" query=\"getting started\"."))
 
 (def max-text-chars
   "Longest prompt body this server sends, so a prompt never grows into a
@@ -34,17 +37,19 @@
 
 (defn- start-text
   "The first-run tour: what hive is, a health check, the catchup that loads
-   context, and the three verbs that carry a session. Pure."
+   context, and the three calls that carry a session, each spelled as the
+   tool call it is. Pure."
   [_args]
-  (str "Hive is one MCP server reached through this bb-mcp head. Its tools take a "
-       "`command` (`memory search`, `project kanban list`, `workflow catchup`); "
-       "`command=\"help\"` lists a tool's verbs.\n\n"
-       "1. Check the machine: call `config doctor`, and fix or report what it lists.\n"
-       "2. Load context: call `project command=\"workflow catchup\" directory=<repo>` "
-       "for the repo you are working in.\n"
-       "3. Three verbs carry a session: `workflow catchup` (what happened), "
-       "`memory search` / `memory add` (what hive knows), `project kanban` (what is open). "
-       "Close with `project command=\"workflow wrap\"`.\n\n"
+  (str "Hive is an MCP server whose tools each take a `command`; "
+       "`command=\"help\"` on any of them lists its verbs.\n\n"
+       "1. Check the machine: call project command=\"config doctor\" and fix or report "
+       "what it lists.\n"
+       "2. Load context: call project command=\"workflow catchup\" directory=<repo> for "
+       "the repo you are working in.\n"
+       "3. Three calls carry a session: project command=\"workflow catchup\" (what "
+       "happened), memory command=\"search\" query=\"<topic>\" and memory command=\"add\" "
+       "(what hive knows), project command=\"kanban list\" (what is open). Close with "
+       "project command=\"workflow wrap\".\n\n"
        skill-hint))
 
 (defn- catchup-text
@@ -55,7 +60,7 @@
          "happened, what is open and which conventions apply in that repo.\n\n"
          "- Start there: catchup is how a session knows its context; do not guess from "
          "the working tree alone.\n"
-         "- Track the work you find or start with `project kanban`.\n\n"
+         "- Track the work you find or start with project command=\"kanban list\".\n\n"
          skill-hint)))
 
 (defn- wrap-text
