@@ -244,7 +244,9 @@
   (let [base-schema (or schema {:type "object" :properties {} :required []})
         advertised  (cond-> {:name name :schema base-schema :description description}
                       (compact/compact? (System/getenv "BB_MCP_TOOL_SCHEMA"))
-                      (compact/compact-tool core-schema))
+                      (compact/compact-tool core-schema)
+                      (compact/lean? (System/getenv "BB_MCP_TOOL_SCHEMA"))
+                      (compact/lean-tool core-schema))
         [schema' rename] (sanitize-schema (:schema advertised))]
     (when (seq rename)
       (binding [*out* *err*]
