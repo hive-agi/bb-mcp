@@ -14,9 +14,11 @@
             [bb-mcp.sense.receptor :as receptor]
             [bb-mcp.async :as async]
             [bb-mcp.resources :as resources]
+            [bb-mcp.skills :as skills]
             [bb-mcp.inflight :as inflight]
             [bb-mcp.tools.always-load :as always-load]
             [bb-mcp.tools.route-map :as route-map]
+            [bb-mcp.prompts :as prompts]
             [propolis.core.errors :as errors]
             [propolis.mcp.methods :as methods]
             [propolis.mcp.revisions :as revisions]
@@ -489,21 +491,56 @@
     (catch Exception e
       (proto/json-rpc-error id :jsonrpc/internal-error (str "Resource source unavailable: " (ex-message e))))))
 
+(defn- skills-answer
+  "The response to a skills/ request: `(answer catalog params)` as the
+   result, its {:error {:code :message :data}} as a JSON-RPC error, and a
+   catalog that cannot be built as -32603. The results carry the 2026-07-28
+   fields (resultType, ttlMs, cacheScope) in every revision: the extension
+   is specified against that revision and its schema requires them."
+  [id params answer]
+  (try
+    (let [result (answer (skills/*catalog*) (or params {}))]
+      (if-let [{:keys [code message data]} (:error result)]
+        (proto/json-rpc-error id code message data)
+        (proto/json-rpc-response id result)))
+    (catch Exception e
+      (proto/json-rpc-error id :jsonrpc/internal-error
+                            (str "Skills unavailable: " (ex-message e))))))
+
+(defmethod handle-method "skills/list" [{:keys [id params]}]
+  (skills-answer id params skills/list-result))
+
+(defmethod handle-method "skills/get" [{:keys [id params]}]
+  (skills-answer id params skills/get-result))
+
 (defmethod handle-method "resources/read" [{:keys [id params] :as msg}]
   (let [uri (:uri params)
         revision (session-revision msg)]
     (if-not (and (string? uri) (not (str/blank? uri)))
       (proto/json-rpc-error id :jsonrpc/invalid-params "Resource URI must be a non-blank string")
       (try
-        (if-let [content (resources/read-resource resources/*source* uri)]
+        (if-let [content (if (skills/skill-uri? uri)
+                           (skills/read-content (skills/*catalog*) uri)
+                           (resources/read-resource resources/*source* uri))]
           (proto/resources-read-response id content revision)
-          (errors/->jsonrpc id (assoc (results/resource-not-found revision uri)
-                                      :message (str "Resource not found: " uri))))
+          (if (skills/skill-uri? uri)
+            ;; SEP-2640: a skill file the server does not serve is -32602
+            ;; whatever the session's revision.
+            (proto/json-rpc-error id :jsonrpc/invalid-params
+                                  (str "No skill file is served at " uri) {:uri uri})
+            (errors/->jsonrpc id (assoc (results/resource-not-found revision uri)
+                                        :message (str "Resource not found: " uri)))))
         (catch Exception e
           (proto/json-rpc-error id :jsonrpc/internal-error (str "Resource read failed: " (ex-message e))))))))
 
 (defmethod handle-method "prompts/list" [{:keys [id] :as msg}]
-  (proto/prompts-list-response id (session-revision msg)))
+  (proto/prompts-list-response id (prompts/descriptors) (session-revision msg)))
+
+(defmethod handle-method "prompts/get" [{:keys [id params] :as msg}]
+  (let [rendered (prompts/render (:name params) (:arguments params))]
+    (if (:error rendered)
+      (proto/json-rpc-error id :jsonrpc/invalid-params (:message rendered) (:data rendered))
+      (proto/prompt-get-response id rendered (session-revision msg)))))
 
 (defn- method-not-found [id method]
   (when (some? id)

@@ -364,6 +364,42 @@ this checkout and prints the negotiated revision, the server version, the
 tool count, one `bash` call and the `subscriptions/listen` acknowledgement.
 It needs `uv` and a running hive-mcp.
 
+### Prompts and instructions
+
+The server advertises `capabilities.prompts` (`listChanged: false`) and
+offers three MCP prompts, which most clients show as slash commands. Each is
+short and points at the hive skills (`skill://hive-getting-started`, the MCP
+skills extension) for the longer form:
+
+| Prompt | Arguments | What it does |
+|--------|-----------|--------------|
+| `hive-start` | none | First-run tour: what hive is, then literal calls: `project command="config doctor"`, `project command="workflow catchup" directory=<repo>`, `memory command="search"`, `memory command="add"`, `project command="kanban list"`, closing with `project command="workflow wrap"`. |
+| `hive-catchup` | `directory` (optional) | Calls `project command="workflow catchup" directory=<repo>` on the repo named, or says to name it. |
+| `hive-wrap` | none | Calls `project command="workflow wrap"` after the work is committed and the kanban card is in review. |
+
+Every prompt ends with the longer form, in two forms: the SEP-2640 skill URI
+`skill://hive-getting-started/SKILL.md` for a client that serves skills, and a
+`memory command="search" query="getting started"` fallback that works on a
+server serving none (bb-mcp serves no `skill://` resources itself).
+
+`prompts/list` returns their descriptors (`name`, `description`, `arguments`);
+`prompts/get` renders one to a single `user`-role text message. The catalogue
+is data in `bb-mcp.prompts`. An unknown prompt name is a `-32602`
+invalid-params error naming the known prompts, and a missing required argument
+is refused the same way. `prompts/list` carries the `2026-07-28` list fields
+(`resultType`, `ttlMs`, `cacheScope`) on that revision; `prompts/get` carries
+`resultType` only, because `GetPromptResult` is a `Result`, not a
+`CacheableResult`.
+
+The `instructions` field (the first text a new agent reads) opens with a short
+preamble before the per-tool route map: ask the user to run the prompt
+`/hive-start` (MCP prompts are user-invoked, so an agent cannot run one
+itself), or call `project command="workflow catchup" directory=<repo>`;
+tool schemas are deferred in some clients, so load one before calling it;
+`project command="config doctor"` checks the machine and
+`project command="workflow wrap"` closes the session. `BB_MCP_INSTRUCTIONS=off`
+turns the whole instructions field off, preamble included.
+
 ### Extensions
 
 An extension adds tools to a head without changing bb-mcp. Set
@@ -401,6 +437,80 @@ An init fn registers a tool source with `bb-mcp.tool-sources`:
   native tools. Leave it out for tools that go through hive-mcp's own gate.
 - With a source registered, `initialize` and `server/discover` advertise
   `tools.listChanged: true`. With none, nothing changes.
+
+### Skills over MCP
+
+bb-mcp serves [Agent Skills](https://agentskills.io/specification) to any MCP
+client through the standard skills extension, `io.modelcontextprotocol/skills`
+([SEP-2640](https://modelcontextprotocol.io/seps/2640-skills-extension),
+specification `ext-skills` beta). Without it, skills reach only Claude Code,
+through `~/.claude/skills`; with it, Codex, Cursor, Gemini CLI, Copilot and any
+other client that implements the extension get the same hive skills from the
+same server.
+
+`initialize` and `server/discover` declare `resources` and
+`extensions: {"io.modelcontextprotocol/skills": {}}`. Then:
+
+| Method | Answer |
+|--------|--------|
+| `skills/list` | Pages of `Skill` entries (`cursor` in, `nextCursor` out, 50 per page, an entry never split): `uri` `skill://<name>/SKILL.md`, `frontmatter` verbatim, and `resources`: every file of the skill with `digest` (`sha256:<64 hex>` of its raw bytes) and `size` (bytes). |
+| `skills/get` | `{uri}` of a SKILL.md: the same entry. A URI that names no served skill is `-32602`. |
+| `resources/read` | Any `skill://` file a manifest lists: text when it is UTF-8, else a base64 `blob`; the bytes are the digested ones. Any other `skill://` URI is `-32602`. |
+
+Results carry `resultType: "complete"`, `ttlMs: 0` and `cacheScope: "private"`.
+A catalog that cannot be built answers `-32603`. `resources/directory/read`
+(`directoryRead`) is not served: every manifest is complete, so a host has no
+need for it.
+
+Skills are deliberately not in `resources/list`. A client finds them through
+`skills/list`, as the extension intends. `resources/list` stays the addon
+resources (`workflow://`, `verb://`) under their own URI policy. A
+`skill://` URI is still readable through `resources/read`.
+
+**Files.** Only bytes inside the skill directory are served. Every directory
+and file is resolved with all symlinks followed (`realpath` on cljw, whose
+`getCanonicalPath` does not resolve them). Anything whose real path is not
+inside the skill's real directory is left out and logged. That covers a link
+to `/etc/passwd`, a link to a directory outside, and a loop such as `a -> .`.
+A skill directory that resolves outside its root is skipped. The walk stops at
+16 directory levels. File count and total size are checked from the listing
+before any byte is read. The catalog keeps only digests and sizes: every
+`resources/read` re-reads the file and sends it only if its size and digest
+still match the manifest. A file edited since the catalog was built answers
+`-32603` instead.
+
+**Where skills come from.** A skill root is a directory of
+`<name>/SKILL.md` skill directories.
+
+| Source | Roots |
+|--------|-------|
+| `BB_MCP_SKILL_ROOTS` | `:`-separated directories. Set, it replaces the defaults; set and empty, no skill is served. |
+| Default | The hive-mcp seed pack `<hive-mcp>/resources/hive-mcp/skills` and the hive-mcp-cli guides `<hive-mcp-cli>/internal/skill/guides`, each when it exists. The checkouts are `HIVE_MCP_DIR` and `HIVE_MCP_CLI_DIR`, else the siblings of the real bb-mcp checkout, found from the path of its own source file (not the working directory), with symlinks such as the `~/.local/share` anchor resolved. |
+| Extensions | An init fn named in `BB_MCP_EXTENSIONS` calls `(bb-mcp.skills/register-root! ::id "/dir")`. |
+
+Roots are read in that order, and the first root to serve a name keeps it. The
+catalog is built on the first skills request and kept for the session.
+
+**Validation.** Each skill is checked when it is loaded, against the rules of
+the reference validator (`skills-ref validate`): `name` is 1-64 characters of
+`a-z`, `0-9` and `-`, with no leading, trailing or double hyphen, and equals its
+directory name; `description` is 1-1024 characters; `compatibility`, if set, is
+at most 500 characters; `metadata` is a mapping. The limits SEP-2640 sets also
+apply: at most 512 files and 16 MiB per skill. A skill that fails is skipped
+and the reason is logged on stderr (`bb-mcp: skill <dir> skipped: ...`).
+Frontmatter fields outside the spec (`primer`, `memory` in the seed pack) are
+logged and served as written, because the extension passes frontmatter through
+verbatim. Hidden files, and files whose names cannot be URI segments, are left
+out of the skill and named in the log.
+
+ClojureWasm has no YAML library, so frontmatter is read by a strict subset
+reader (`bb-mcp.skills.frontmatter`): block mappings and sequences, flow
+sequences of scalars, quoted and plain scalars, and block scalars. Anything
+outside that subset is refused instead of guessed at. Anchors, tags, flow
+mappings and an unquoted value containing `: ` are all refused. A host
+re-parses `SKILL.md` with a full YAML parser and compares the result with the
+entry, so a guessed reading would fail on the host anyway. SHA-256 is computed
+in Clojure (`bb-mcp.skills.sha256`), because cljw has no `MessageDigest`.
 
 ### Caller identity
 
