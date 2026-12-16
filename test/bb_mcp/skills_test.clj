@@ -367,3 +367,94 @@
     (is (some #{@fixture-root} (skills/roots)))
     (finally (skills/unregister-root! ::fixture)))
   (is (not (some #{@fixture-root} (skills/roots)))))
+
+;; ── symlinks, loops and limits ───────────────────────────────────────────────
+
+(defn- ln-s!
+  "Make symlink `link` -> `target` with ln (neither runtime's file API
+   creates one on both). Returns true when the link exists."
+  [target link]
+  (let [run (or (try (resolve 'cljw.process/run) (catch Exception _ nil))
+                (fn [argv]
+                  (let [p (.waitFor (.start (ProcessBuilder. ^java.util.List argv)))]
+                    {:exit p})))]
+    (zero? (:exit (run ["ln" "-s" target link])))))
+
+(defonce ^:private symlink-root
+  (delay
+    (let [base (str (or (System/getenv "TMPDIR") "/tmp") "/bb-mcp-skills-links-" (System/currentTimeMillis))
+          root (str base "/root")
+          out (str base "/outside")]
+      (io/make-parents (io/file root "sk" "refs" "g.md"))
+      (spit (io/file root "sk" "SKILL.md") "---\nname: sk\ndescription: Links.\n---\nBody\n")
+      (spit (io/file root "sk" "refs" "g.md") "guide\n")
+      (io/make-parents (io/file out "secret.md"))
+      (spit (io/file out "secret.md") "outside the skill\n")
+      (io/make-parents (io/file out "esc" "SKILL.md"))
+      (spit (io/file out "esc" "SKILL.md") "---\nname: esc\ndescription: Outside the root.\n---\n")
+      (ln-s! "/etc/passwd" (str root "/sk/passwd"))
+      (ln-s! out (str root "/sk/ext"))
+      (ln-s! "." (str root "/sk/a"))
+      (ln-s! "." (str root "/sk/b"))
+      (ln-s! "../.." (str root "/sk/refs/up"))
+      (ln-s! (str out "/esc") (str root "/esc"))
+      root)))
+
+(deftest symlinks-never-lead-out-of-a-skill
+  (let [logged (atom [])
+        cat (skills/build [@symlink-root] #(swap! logged conj %))
+        sk (get-in cat [:by-uri "skill://sk/SKILL.md"])]
+    (is (= ["skill://sk/SKILL.md" "skill://sk/refs/g.md"] (mapv :uri (:resources sk)))
+        "passwd -> /etc/passwd, ext -> outside, and the loops are absent from the manifest")
+    (is (nil? (get-in cat [:by-uri "skill://esc/SKILL.md"])) "a skill dir linked outside the root is not served")
+    (is (some #(str/includes? % "outside its root") @logged))
+    (binding [skills/*catalog* (constantly cat)]
+      (doseq [uri ["skill://sk/passwd" "skill://sk/ext/secret.md" "skill://sk/a/SKILL.md"
+                   "skill://sk/refs/up/sk/SKILL.md" "skill://esc/SKILL.md"]]
+        (let [response (core/handle-method {:jsonrpc "2.0" :id 1 :method "resources/read"
+                                            :params {:uri uri}})]
+          (is (= -32602 (get-in response [:error :code])) uri)
+          (is (nil? (:result response)) uri))))))
+
+(deftest a-symlink-loop-finishes-fast
+  (let [t0 (System/currentTimeMillis)
+        cat (skills/build [@symlink-root] (fn [_]))]
+    (is (< (- (System/currentTimeMillis) t0) 10000))
+    (is (= 2 (count (:resources (get-in cat [:by-uri "skill://sk/SKILL.md"])))))))
+
+(deftest a-skill-over-the-limits-is-skipped-before-reading
+  (let [dir (str (or (System/getenv "TMPDIR") "/tmp") "/bb-mcp-skills-big-" (System/currentTimeMillis))
+        logged (atom [])]
+    (spit (io/file (doto (io/file dir "many") .mkdirs) "SKILL.md")
+          "---\nname: many\ndescription: Too many files.\n---\n")
+    (doseq [i (range (inc skills/max-files))]
+      (spit (io/file dir "many" (str "f" i ".md")) "x"))
+    (is (empty? (:skills (skills/build [dir] #(swap! logged conj %)))))
+    (is (some #(str/includes? % "file limit") @logged))))
+
+(deftest block-scalar-chomping-matches-yaml
+  (is (= "x\n\n" (get (fm/parse-yaml "a: |+\n  x\n\n") "a")) "keep at the end of the document")
+  (is (= "x\n\n\n" (get (fm/parse-yaml "a: |+\n  x\n\n\nb: 1") "a")) "keep before a key")
+  (is (= "x\n" (get (fm/parse-yaml "a: |\n  x\n\n") "a")) "clip")
+  (is (= "x" (get (fm/parse-yaml "a: |-\n  x\n\n") "a")) "strip")
+  (is (= "x y\n\n" (get (fm/parse-yaml "a: >+\n  x\n  y\n\nb: 1") "a")) "folded keep"))
+
+(deftest the-checkout-comes-from-the-source-file
+  (is (= "/src/bb-mcp" (.getPath (skills/checkout-from-source "/src/bb-mcp/src/bb_mcp/skills.clj"))))
+  (is (nil? (skills/checkout-from-source "jar:file:/x.jar!/bb_mcp/skills.clj")))
+  (is (nil? (skills/checkout-from-source nil))))
+
+(deftest a-file-changed-after-listing-is-not-served
+  (let [dir (str (or (System/getenv "TMPDIR") "/tmp") "/bb-mcp-skills-stale-" (System/currentTimeMillis))
+        f (io/file dir "st" "SKILL.md")]
+    (io/make-parents f)
+    (spit f "---\nname: st\ndescription: Stale.\n---\none\n")
+    (let [cat (skills/build [dir] (fn [_]))]
+      (is (= "---\nname: st\ndescription: Stale.\n---\none\n"
+             (:text (skills/read-content cat "skill://st/SKILL.md"))))
+      (spit f "---\nname: st\ndescription: Stale.\n---\ntwo\n")
+      (binding [skills/*catalog* (constantly cat)]
+        (is (= -32603 (get-in (core/handle-method {:jsonrpc "2.0" :id 1 :method "resources/read"
+                                                   :params {:uri "skill://st/SKILL.md"}})
+                              [:error :code]))
+            "bytes that no longer match the manifest digest are never sent")))))

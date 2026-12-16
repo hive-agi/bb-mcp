@@ -195,19 +195,73 @@
   (let [ext (some-> (re-find #"\.([A-Za-z0-9]+)$" file-name) second str/lower-case)]
     (get mime-types ext "application/octet-stream")))
 
+(def max-depth
+  "Deepest directory level read inside a skill. With the canonical-path
+   check below a symlink loop cannot recur; this bounds a real deep tree."
+  16)
+
+(defn- realpath-runner
+  "cljw.process/run when this runtime has it (cljw), else nil."
+  []
+  (try (resolve 'cljw.process/run) (catch Exception _ nil)))
+
+(defn- cljw? []
+  (try (some? (resolve 'cljw.net/connect)) (catch Exception _ false)))
+
+(defn canonical-paths
+  "{path canonical-path} for `paths`, every symlink resolved. The JVM's
+   File.getCanonicalPath resolves them; cljw's does not, so there the
+   paths go through one `realpath -m -z` call. On a cljw that cannot run it
+   this throws rather than answer unresolved paths. Boundary I/O."
+  [paths]
+  (let [paths (vec paths)]
+    (cond
+      (empty? paths) {}
+      (realpath-runner)
+      (let [{:keys [exit out err]} ((realpath-runner) (into ["realpath" "-m" "-z" "--"] paths))
+            outs (when (zero? exit) (vec (remove empty? (str/split (str out) #"\u0000"))))]
+        (when-not (= (count paths) (count outs))
+          (throw (ex-info (str "realpath failed: " (str/trim (str err))) {:paths paths})))
+        (zipmap paths outs))
+      (cljw?) (throw (ex-info "this cljw cannot resolve symlinks (no cljw.process/run)" {}))
+      :else (zipmap paths (map #(.getCanonicalPath (io/file %)) paths)))))
+
+(defn- under?
+  "True when canonical path `p` lies strictly inside canonical directory `dir`."
+  [dir p]
+  (str/starts-with? p (str dir "/")))
+
 (defn- files-under
-  "[relative-path java.io.File] of every regular file under directory `dir`,
-   sorted by path, with the paths of left-out files under :skipped."
-  [dir]
-  (loop [todo [[[] dir]] files [] skipped []]
+  "{:files [[relative-path canonical-path] ...] :skipped [...]} of the regular
+   files inside skill directory `dir` (canonical path `canon`), sorted by
+   relative path, or {:error reason}. An entry whose canonical path is not
+   strictly inside `canon` (a symlink out of the skill, or back to a parent,
+   as a loop `a -> .` is) is left out and listed under :skipped, so nothing
+   outside the skill is ever served. The walk stops with an error past
+   `max-depth` levels or `max-files` files; sizes come from File.length, so
+   no byte is read here."
+  [dir canon]
+  (loop [todo [[[] dir]] files [] skipped [] seen #{canon}]
     (if-let [[[segs d] & more] (seq todo)]
       (let [children (sort-by #(.getName %) (or (.listFiles d) []))
             {ok true bad false} (group-by #(segment-ok? (.getName %)) children)
-            dirs (filter #(.isDirectory %) ok)
-            regular (filter #(.isFile %) ok)]
-        (recur (into (vec more) (map (fn [c] [(conj segs (.getName c)) c])) dirs)
-               (into files (map (fn [c] [(str/join "/" (conj segs (.getName c))) c])) regular)
-               (into skipped (map #(str/join "/" (conj segs (.getName %)))) bad)))
+            canon-of (canonical-paths (map #(.getPath %) ok))
+            rel #(str/join "/" (conj segs (.getName %)))
+            inside (filter #(let [c (canon-of (.getPath %))] (and (under? canon c) (not (seen c)))) ok)
+            outside (remove (set inside) ok)
+            dirs (filter #(.isDirectory %) inside)
+            regular (filter #(.isFile %) inside)
+            files (into files (map (fn [c] [(rel c) (canon-of (.getPath c))])) regular)]
+        (cond
+          (> (count files) max-files)
+          {:error (str "more than " max-files " files exceed the " max-files "-file limit")}
+          (and (seq dirs) (>= (count segs) max-depth))
+          {:error (str "directories nested deeper than " max-depth " levels")}
+          :else
+          (recur (into (vec more) (map (fn [c] [(conj segs (.getName c)) c])) dirs)
+                 files
+                 (-> skipped (into (map rel) bad) (into (map rel) outside))
+                 (into seen (map #(canon-of (.getPath %))) dirs))))
       {:files (vec (sort-by first files)) :skipped skipped})))
 
 ;; ---------------------------------------------------------------------------
@@ -219,57 +273,67 @@
   (str scheme skill-path "/SKILL.md"))
 
 (defn load-skill
-  "{:entry Skill :files {uri {:bytes :mimeType}}} for the skill directory
-   `dir`, or {:error reason} when it breaks the Agent Skills specification
-   or the SEP-2640 limits. :warnings lists what was left out or tolerated.
-   Boundary I/O (reads the directory)."
-  [dir]
+  "{:entry Skill :files {uri {:path :digest :size :mimeType}}} for the skill
+   directory `dir` inside the root whose canonical path is `root-canon`, or
+   {:error reason}. :warnings lists what was left out or tolerated.
+
+   A skill directory that resolves outside its root (a symlink out) is
+   refused, and so is any file that resolves outside the skill. File count
+   and total size are checked from the directory listing before a byte is
+   read. Only the digests and sizes are kept: each read re-reads the file
+   and checks it against them. Boundary I/O (reads the directory)."
+  [dir root-canon]
   (let [dir-name (.getName dir)
+        canon (get (canonical-paths [(.getPath dir)]) (.getPath dir))
         md (io/file dir "SKILL.md")]
     (cond
       (not (segment-ok? dir-name))
       {:error (str "directory name '" dir-name "' cannot be a skill:// path segment")}
 
+      (not (under? root-canon canon))
+      {:error (str "resolves to " canon ", outside its root " root-canon)}
+
       (not (.isFile md))
       {:error "missing SKILL.md"}
 
       :else
-      (let [md-bytes (read-bytes md)
-            parsed (try {:fm (:frontmatter (fm/read-skill-md (or (utf8-text md-bytes) "")))}
-                        (catch Exception e {:error (ex-message e)}))]
-        (if-let [e (:error parsed)]
-          {:error (str "SKILL.md: " e)}
-          (let [frontmatter (:fm parsed)
-                errors (validation-errors frontmatter dir-name)
-                {:keys [files skipped]} (files-under dir)
-                loaded (mapv (fn [[path f]]
-                               (let [bs (if (= "SKILL.md" path) md-bytes (read-bytes f))]
-                                 {:uri (str scheme dir-name "/" path)
-                                  :bytes bs
-                                  :mimeType (mime-type path)}))
-                             files)
-                total (reduce + 0 (map #(alength ^bytes (:bytes %)) loaded))]
+      (let [{:keys [files skipped error]} (files-under dir canon)
+            md-canon (some (fn [[p c]] (when (= "SKILL.md" p) c)) files)
+            sizes (when-not error (mapv (fn [[_ c]] (.length (io/file c))) files))
+            total (reduce + 0 sizes)]
+        (cond
+          error {:error error}
+          (nil? md-canon) {:error "SKILL.md resolves outside the skill"}
+          (> total max-bytes) {:error (str total " bytes exceed the " max-bytes "-byte limit")}
+          :else
+          (let [md-bytes (read-bytes (io/file md-canon))
+                parsed (try {:fm (:frontmatter (fm/read-skill-md (or (utf8-text md-bytes) "")))}
+                            (catch Exception e {:error (ex-message e)}))
+                errors (when-let [fm (:fm parsed)] (validation-errors fm dir-name))]
             (cond
+              (:error parsed) {:error (str "SKILL.md: " (:error parsed))}
               (seq errors) {:error (str/join "; " errors)}
-              (> (count loaded) max-files)
-              {:error (str (count loaded) " files exceed the " max-files "-file limit")}
-              (> total max-bytes)
-              {:error (str total " bytes exceed the " max-bytes "-byte limit")}
               :else
-              {:entry {:uri (skill-uri dir-name)
-                       :frontmatter frontmatter
-                       :resources (mapv (fn [{:keys [uri bytes]}]
-                                          {:uri uri :digest (digest bytes) :size (alength ^bytes bytes)})
-                                        loaded)}
-               :files (into {} (map (fn [{:keys [uri bytes mimeType]}]
-                                      [uri {:bytes bytes :mimeType mimeType}]))
-                            loaded)
-               :warnings (cond-> []
-                           (seq (extra-fields frontmatter))
-                           (conj (str "fields outside the Agent Skills spec, served as written: "
-                                      (str/join ", " (extra-fields frontmatter))))
-                           (seq skipped)
-                           (conj (str "left out (not a servable path): " (str/join ", " skipped))))})))))))
+              (let [frontmatter (:fm parsed)
+                    loaded (mapv (fn [[path c]]
+                                   (let [bs (if (= "SKILL.md" path) md-bytes (read-bytes (io/file c)))]
+                                     {:uri (str scheme dir-name "/" path)
+                                      :path c
+                                      :digest (digest bs)
+                                      :size (alength ^bytes bs)
+                                      :mimeType (mime-type path)}))
+                                 files)]
+                {:entry {:uri (skill-uri dir-name)
+                         :frontmatter frontmatter
+                         :resources (mapv #(select-keys % [:uri :digest :size]) loaded)}
+                 :files (into {} (map (juxt :uri #(dissoc % :uri))) loaded)
+                 :warnings (cond-> []
+                             (seq (extra-fields frontmatter))
+                             (conj (str "fields outside the Agent Skills spec, served as written: "
+                                        (str/join ", " (extra-fields frontmatter))))
+                             (seq skipped)
+                             (conj (str "left out (hidden, not a URI segment, or resolving outside the skill): "
+                                        (str/join ", " skipped))))}))))))))
 
 (defn build
   "The catalog of the skill `roots` (directories holding <name>/SKILL.md),
@@ -280,14 +344,16 @@
   [roots log]
   (let [acc (reduce
              (fn [acc root]
-               (let [rd (io/file root)]
-                 (if-not (.isDirectory rd)
+               (let [rd (io/file root)
+                     root-canon (when (.isDirectory rd)
+                                  (get (canonical-paths [(.getPath rd)]) (.getPath rd)))]
+                 (if-not root-canon
                    acc
                    (reduce
                     (fn [acc d]
                       (let [where (str (.getPath d))
                             {:keys [entry files warnings error]}
-                            (try (load-skill d)
+                            (try (load-skill d root-canon)
                                  (catch Exception e {:error (str "unreadable: " (ex-message e))}))]
                         (cond
                           error (do (log (str "skill " where " skipped: " error)) acc)
@@ -322,7 +388,7 @@
    `checkout` (`<parent>/hive-mcp`, `<parent>/hive-mcp-cli`). Pure but for
    the directory test `dir?`."
   [env checkout dir?]
-  (let [parent (some-> checkout io/file .getCanonicalFile .getParentFile .getPath)
+  (let [parent (some-> checkout io/file .getParentFile .getPath)
         home (fn [var sibling]
                (or (not-empty (str/trim (str (get env var))))
                    (when parent (str parent "/" sibling))))]
@@ -368,8 +434,29 @@
   (reload!)
   nil)
 
-(defn- checkout-dir []
-  (System/getProperty "user.dir"))
+(def ^:private source-file
+  "This file's path as the loader saw it: absolute on bb, relative to the
+   working directory on cljw (whose launcher cds into the checkout)."
+  *file*)
+
+(defn checkout-from-source
+  "The bb-mcp checkout `source` (this file, src/bb_mcp/skills.clj) lives in,
+   or nil when it is not a path ending so. Pure but for the canonicalization."
+  [source]
+  (let [f (some-> source str not-empty io/file .getAbsoluteFile)]
+    (when (and f (str/ends-with? (.getPath f) "src/bb_mcp/skills.clj"))
+      (some-> f .getParentFile .getParentFile .getParentFile))))
+
+(defn- checkout-dir
+  "The bb-mcp checkout this namespace was loaded from, resolved from its own
+   source path, not from the working directory; user.dir only when the
+   source path says nothing (loaded from a jar)."
+  []
+  (let [dir (or (some-> (checkout-from-source source-file) .getPath)
+                (System/getProperty "user.dir"))]
+    ;; Resolved, so a checkout reached through the ~/.local/share anchor
+    ;; finds the packs beside the real checkout.
+    (or (try (get (canonical-paths [dir]) dir) (catch Exception _ nil)) dir)))
 
 (defn roots
   "Every root served, in order: the configured ones, then the contributed."
@@ -445,12 +532,19 @@
 (defn read-content
   "The resources/read content of the skill file `uri` in catalog `cat`: text
    when its bytes are UTF-8, else a base64 blob; nil when `uri` is not a
-   listed file. The bytes are the ones the manifest digests."
+   listed file. The file is read again from the canonical path it was listed
+   at, and served only when its size and digest still match the manifest;
+   a file changed since the catalog was built throws, so the client gets an
+   internal error and never bytes its manifest does not describe."
   [cat uri]
-  (when-let [{:keys [bytes mimeType]} (get-in cat [:files uri])]
-    (if-let [text (utf8-text bytes)]
-      {:uri uri :mimeType mimeType :text text}
-      {:uri uri :mimeType mimeType :blob (base64 bytes)})))
+  (when-let [{:keys [path digest size mimeType]} (get-in cat [:files uri])]
+    (let [bs (read-bytes (io/file path))]
+      (when-not (and (= size (alength ^bytes bs)) (= digest (bb-mcp.skills/digest bs)))
+        (throw (ex-info (str uri " changed on disk since the catalog was built; reload to serve it")
+                        {:uri uri})))
+      (if-let [text (utf8-text bs)]
+        {:uri uri :mimeType mimeType :text text}
+        {:uri uri :mimeType mimeType :blob (base64 bs)}))))
 
 (defn resource-descriptors
   "resources/list descriptors of the SKILL.md of every skill in `cat`, so a
