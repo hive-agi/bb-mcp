@@ -19,6 +19,7 @@
             [bb-mcp.async-test]
             [bb-mcp.resources-test]
             [bb-mcp.resources-policy-test]
+            [bb-mcp.skills-test]
             [bb-mcp.concurrent-test]
             [bb-mcp.tools.always-load-test]
             [bb-mcp.tools.nrepl-test]

@@ -27,6 +27,7 @@
    'bb-mcp.async-test
    'bb-mcp.resources-test
    'bb-mcp.resources-policy-test
+   'bb-mcp.skills-test
    'bb-mcp.tool-sources-test
    'bb-mcp.runtime-deps-test
    'bb-mcp.cljw-suite-test])
