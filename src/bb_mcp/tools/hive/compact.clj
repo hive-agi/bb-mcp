@@ -13,7 +13,7 @@
 
 (def modes
   "Recognised values of BB_MCP_TOOL_SCHEMA."
-  #{"full" "compact"})
+  #{"full" "compact" "lean"})
 
 (defn mode
   "\"full\" or \"compact\" from an environment value; unset or unknown reads
@@ -28,6 +28,13 @@
   "True when `env-value` selects the compact mode."
   [env-value]
   (= "compact" (mode env-value)))
+
+(defn lean?
+  "True when `env-value` selects the lean mode: compact, and a tool's own
+   per-command parameters dropped too. Opt-in until a lab gate shows it
+   keeps the pass rate."
+  [env-value]
+  (= "lean" (mode env-value)))
 
 (def ^:private code-edit-properties
   "Parameters a strict MCP client must see to invoke carto editing through code.
@@ -103,3 +110,23 @@
                             :properties (select-keys full-props visible)
                             :additionalProperties true)
              :description (str description (hint name full-props dropped))))))
+
+(defn lean-tool
+  "TOOL compacted past its core: of the core parameters (all of them when no
+   core schema is known, as for an addon tool) only `command`, the required
+   ones and the SHARED ones stay listed. A parameter whose description tags
+   the commands it belongs to, `[search, fetch] ...`, is per-command: it is
+   dropped from the listing, named in the hint, and still accepted, the
+   schema staying open. For code the carto edit parameters stay listed.
+   TOOL unchanged when nothing would be dropped."
+  [{:keys [name schema] :as tool} core-schema]
+  (let [full-props (or (:properties schema) {})
+        required   (set (:required schema))
+        base       (keys (if core-schema (:properties core-schema) full-props))
+        listed?    (fn [k] (or (= "command" k)
+                               (contains? required k)
+                               (and (= "code" name) (contains? code-edit-properties k))
+                               (= ["other"] (owners (get full-props k)))))]
+    (compact-tool tool {:properties (into {} (for [k base
+                                                    :when (and (contains? full-props k) (listed? k))]
+                                                [k (get full-props k)]))})))
