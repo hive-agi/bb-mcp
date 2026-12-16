@@ -89,7 +89,8 @@
 (def base-capabilities
   "What every bb-mcp session advertises."
   {:tools {:listChanged false}
-   :resources {:listChanged false}})
+   :resources {:listChanged false}
+   :prompts {:listChanged false}})
 
 ;; Every builder below takes the session's agreed `revision` last; without it
 ;; the result is shaped for `protocol-version`.
@@ -175,10 +176,22 @@
    (json-rpc-response id (listed revision {:resources resources}))))
 
 (defn prompts-list-response
-  "prompts/list result. This server has no prompts."
-  ([id] (prompts-list-response id protocol-version))
-  ([id revision]
-   (json-rpc-response id (listed revision {:prompts []}))))
+  "prompts/list result: the prompt descriptors this server offers, each
+   shaped for `revision`."
+  ([id] (prompts-list-response id [] protocol-version))
+  ([id prompts] (prompts-list-response id prompts protocol-version))
+  ([id prompts revision]
+   (json-rpc-response id (listed revision {:prompts (vec prompts)}))))
+
+(defn prompt-get-response
+  "prompts/get result: the description and the messages a prompt renders to."
+  ([id result] (prompt-get-response id result protocol-version))
+  ([id {:keys [description messages]} revision]
+   (json-rpc-response
+    id
+    (listed revision
+            (cond-> {:messages (vec messages)}
+              description (assoc :description description))))))
 
 (defn ping-response
   "The ping result: an empty object."

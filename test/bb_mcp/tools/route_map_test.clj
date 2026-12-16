@@ -32,9 +32,11 @@
                                {:name "" :description "nameless is skipped"}
                                {:name "memory" :description "Consolidated memory operations. Commands: add."}])))))
 
-(deftest instructions-lead-with-the-header
+(deftest the-preamble-leads-then-the-header-then-the-tool-lines
   (let [text (rm/instructions [cloak])]
-    (is (str/starts-with? text rm/header))
+    (is (str/starts-with? text rm/preamble)
+        "the instructions open with where a new session begins")
+    (is (str/includes? text rm/header) "then the per-tool paragraph")
     (is (str/includes? text "\n- cloak: Sealing for hive memory")))
   (is (nil? (rm/instructions [])) "no tools, no instructions"))
 

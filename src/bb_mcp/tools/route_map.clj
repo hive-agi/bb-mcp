@@ -18,11 +18,21 @@
   "Longest lead sentence kept per tool, so the whole map stays small."
   200)
 
+(def preamble
+  "The first lines of the instructions: where a new session begins, before
+   the per-tool map. The instructions field is the first text a new agent
+   reads, and a client that defers tool schemas shows only this text until a
+   schema is loaded, so the way in is said here, not left to be guessed."
+  (str "New here? Run the prompt hive-start (prompts/get name=\"hive-start\"), "
+       "or call project command=\"workflow catchup\" directory=<repo>.\n"
+       "Tools are deferred in some clients: load a tool's schema before calling it "
+       "(Claude Code: ToolSearch \"select:mcp__<server>__<tool>\").\n"
+       "Check the machine with config doctor; close a session with workflow wrap."))
+
 (def header
   "The paragraph before the per-tool lines."
   (str "hive tools, one per area. Most take a `command` and answer command=\"help\" with their verbs. "
-       "A client that defers tool schemas must load a tool before calling it "
-       "(Claude Code: ToolSearch \"select:mcp__<server>__<tool>\"). Pick the tool by area:"))
+       "Pick the tool by area:"))
 
 (defn- clip
   "TEXT cut to at most N characters at a word boundary, with an ellipsis. Pure."
@@ -55,19 +65,25 @@
       (str "- " name))))
 
 (defn instructions
-  "The instructions text for tool SPECS, or nil when there are none. Pure."
+  "The instructions text for tool SPECS, or nil when there are none: the
+   `preamble`, then the tool map. Pure."
   [specs]
   (let [lines (route-lines specs)]
     (when (seq lines)
-      (str/join "\n" (cons header lines)))))
+      (str/join "\n" (concat [preamble "" header] lines)))))
 
 (defn enabled?
   "Whether an environment VALUE leaves the instructions on. Pure."
   [value]
   (not= "off" (some-> value str/trim str/lower-case)))
 
+(defn env-value
+  "The value of `env-var` as this process sees it. Rebound by tests."
+  []
+  (System/getenv env-var))
+
 (defn from-env
   "`instructions` for SPECS unless BB_MCP_INSTRUCTIONS turns them off."
   [specs]
-  (when (enabled? (System/getenv env-var))
+  (when (enabled? (env-value))
     (instructions specs)))
