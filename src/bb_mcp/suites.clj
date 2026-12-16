@@ -12,6 +12,7 @@
    'bb-mcp.tools.route-map-test
    'bb-mcp.tools.nrepl-test
    'bb-mcp.protocol-test
+   'bb-mcp.prompts-test
    'bb-mcp.wire.bencode-test
    'bb-mcp.wire.bencode-props-test
    'bb-mcp.wire.bencode-mutation-test
