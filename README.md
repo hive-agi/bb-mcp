@@ -426,13 +426,30 @@ A catalog that cannot be built answers `-32603`. `resources/directory/read`
 (`directoryRead`) is not served: every manifest is complete, so a host has no
 need for it.
 
+Skills are deliberately not in `resources/list`. A client finds them through
+`skills/list`, as the extension intends. `resources/list` stays the addon
+resources (`workflow://`, `verb://`) under their own URI policy. A
+`skill://` URI is still readable through `resources/read`.
+
+**Files.** Only bytes inside the skill directory are served. Every directory
+and file is resolved with all symlinks followed (`realpath` on cljw, whose
+`getCanonicalPath` does not resolve them). Anything whose real path is not
+inside the skill's real directory is left out and logged. That covers a link
+to `/etc/passwd`, a link to a directory outside, and a loop such as `a -> .`.
+A skill directory that resolves outside its root is skipped. The walk stops at
+16 directory levels. File count and total size are checked from the listing
+before any byte is read. The catalog keeps only digests and sizes: every
+`resources/read` re-reads the file and sends it only if its size and digest
+still match the manifest. A file edited since the catalog was built answers
+`-32603` instead.
+
 **Where skills come from.** A skill root is a directory of
 `<name>/SKILL.md` skill directories.
 
 | Source | Roots |
 |--------|-------|
 | `BB_MCP_SKILL_ROOTS` | `:`-separated directories. Set, it replaces the defaults; set and empty, no skill is served. |
-| Default | The hive-mcp seed pack `<hive-mcp>/resources/hive-mcp/skills` and the hive-mcp-cli guides `<hive-mcp-cli>/internal/skill/guides`, each when it exists. The checkouts are `HIVE_MCP_DIR` and `HIVE_MCP_CLI_DIR`, else the siblings of this bb-mcp checkout. |
+| Default | The hive-mcp seed pack `<hive-mcp>/resources/hive-mcp/skills` and the hive-mcp-cli guides `<hive-mcp-cli>/internal/skill/guides`, each when it exists. The checkouts are `HIVE_MCP_DIR` and `HIVE_MCP_CLI_DIR`, else the siblings of the real bb-mcp checkout, found from the path of its own source file (not the working directory), with symlinks such as the `~/.local/share` anchor resolved. |
 | Extensions | An init fn named in `BB_MCP_EXTENSIONS` calls `(bb-mcp.skills/register-root! ::id "/dir")`. |
 
 Roots are read in that order, and the first root to serve a name keeps it. The
