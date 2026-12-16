@@ -91,6 +91,12 @@
   {:tools {:listChanged false}
    :resources {:listChanged false}})
 
+(def served-capabilities
+  "`base-capabilities` plus the MCP extensions this server implements:
+   io.modelcontextprotocol/skills (SEP-2640, see `bb-mcp.skills`), which
+   requires the resources capability declared beside it."
+  (assoc base-capabilities :extensions {"io.modelcontextprotocol/skills" {}}))
+
 ;; Every builder below takes the session's agreed `revision` last; without it
 ;; the result is shaped for `protocol-version`.
 
@@ -105,7 +111,7 @@
     id
     (results/initialize-result
      revision
-     (merge-with merge base-capabilities extra-capabilities)
+     (merge-with merge served-capabilities extra-capabilities)
      {:name server-name :version server-version}
      instructions))))
 
@@ -119,7 +125,7 @@
     id
     (assoc (results/discover-result
             supported-revisions
-            (merge-with merge base-capabilities extra-capabilities)
+            (merge-with merge served-capabilities extra-capabilities)
             {:instructions instructions})
            :_meta {server-info-key {:name server-name :version server-version}}))))
 

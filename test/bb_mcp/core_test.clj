@@ -509,7 +509,7 @@
     (let [result (:result (core/handle-request request))]
       (is (m/validate (mcp-schema/schema-for :discover-result modern) result))
       (is (= proto/supported-revisions (:supportedVersions result)))
-      (is (= proto/base-capabilities (:capabilities result)))
+      (is (= proto/served-capabilities (:capabilities result)))
       (is (string? (:instructions result)) "the tool route map rides on discover")
       (is (= {:name proto/server-name :version proto/server-version}
              (get-in result [:_meta proto/server-info-key]))))))
