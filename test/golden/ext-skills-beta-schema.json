@@ -1,0 +1,76 @@
+{
+  "$comment": "Vendored subset of https://github.com/modelcontextprotocol/ext-skills schema/beta/schema.json at commit dbb463d860160217d15fabb597ac9d079fdaf16c (2026-11-20): the $defs a skills server produces, copied verbatim except descriptions. bb-mcp.skills-test validates its wire output against these definitions.",
+  "$defs": {
+    "SkillResource": {
+      "type": "object",
+      "properties": {
+        "uri": {"type": "string"},
+        "digest": {"type": "string"},
+        "size": {"type": "integer"}
+      },
+      "required": ["digest", "size", "uri"]
+    },
+    "Skill": {
+      "type": "object",
+      "properties": {
+        "uri": {"type": "string"},
+        "frontmatter": {
+          "type": "object",
+          "additionalProperties": {},
+          "properties": {
+            "name": {"type": "string"},
+            "description": {"type": "string"}
+          },
+          "required": ["description", "name"]
+        },
+        "resources": {
+          "anyOf": [
+            {"type": "array", "items": {"$ref": "#/$defs/SkillResource"}},
+            {"const": "dynamic", "type": "string"}
+          ]
+        },
+        "_meta": {"type": "object"}
+      },
+      "required": ["frontmatter", "resources", "uri"]
+    },
+    "ListSkillsResult": {
+      "type": "object",
+      "properties": {
+        "skills": {"type": "array", "items": {"$ref": "#/$defs/Skill"}},
+        "nextCursor": {"type": "string"},
+        "_meta": {"type": "object"},
+        "resultType": {"type": "string"},
+        "ttlMs": {"minimum": 0, "type": "integer"},
+        "cacheScope": {"enum": ["private", "public"], "type": "string"}
+      },
+      "required": ["cacheScope", "resultType", "skills", "ttlMs"]
+    },
+    "GetSkillResult": {
+      "type": "object",
+      "properties": {
+        "skill": {"$ref": "#/$defs/Skill"},
+        "ttlMs": {"minimum": 0, "type": "integer"},
+        "cacheScope": {"enum": ["private", "public"], "type": "string"},
+        "_meta": {"type": "object"},
+        "resultType": {"type": "string"}
+      },
+      "required": ["cacheScope", "resultType", "skill", "ttlMs"]
+    },
+    "JSONRPCErrorResponse": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {"type": "string", "const": "2.0"},
+        "id": {"type": ["string", "integer"]},
+        "error": {
+          "type": "object",
+          "properties": {
+            "code": {"type": "integer"},
+            "message": {"type": "string"}
+          },
+          "required": ["code", "message"]
+        }
+      },
+      "required": ["error", "jsonrpc"]
+    }
+  }
+}
