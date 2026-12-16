@@ -299,8 +299,12 @@
    this namespace reads. Line numbers in errors count the opening `---` as
    line 1. Throws ex-info (with :line) on anything outside the subset."
   [yaml]
-  (let [lines (into [] (map-indexed (fn [i raw] (line-info (+ 2 i) raw)))
-                    (str/split (str yaml) #"\n" -1))
+  (let [raws (str/split (str yaml) #"\n" -1)
+        ;; A final newline ends the last line; it does not start an empty
+        ;; one. Counting it as a line would add one kept newline to a
+        ;; trailing |+ block scalar that YAML does not have.
+        raws (if (and (> (count raws) 1) (= "" (peek raws))) (pop raws) raws)
+        lines (into [] (map-indexed (fn [i raw] (line-info (+ 2 i) raw))) raws)
         start (next-content lines 0)]
     (if (= start (count lines))
       {}
