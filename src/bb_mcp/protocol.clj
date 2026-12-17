@@ -7,7 +7,8 @@
             [propolis.core.jsonrpc :as jsonrpc]
             [propolis.core.errors :as errors]
             [propolis.mcp.revisions :as revisions]
-            [propolis.mcp.results :as results]))
+            [propolis.mcp.results :as results]
+            [propolis.mcp.skills :as skills]))
 
 ;; MCP protocol revisions
 (def supported-revisions
@@ -96,7 +97,7 @@
   "`base-capabilities` plus the MCP extensions this server implements:
    io.modelcontextprotocol/skills (SEP-2640, see `bb-mcp.skills`), which
    requires the resources capability declared beside it."
-  (assoc base-capabilities :extensions {"io.modelcontextprotocol/skills" {}}))
+  (assoc base-capabilities :extensions (skills/capability)))
 
 ;; Every builder below takes the session's agreed `revision` last; without it
 ;; the result is shaped for `protocol-version`.

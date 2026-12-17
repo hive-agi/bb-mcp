@@ -8,7 +8,7 @@
  {;; :cljw: the library deps of the ClojureWasm runtime. start-bb-mcp.sh runs
   ;; `cljw -A:cljw -m bb-mcp.core`; cljw does not read bb.edn, so every library
   ;; src/ requires must be listed here too. Keep the versions equal to bb.edn.
-  :cljw {:extra-deps {io.github.hive-agi/propolis {:mvn/version "0.1.3"}}}
+  :cljw {:extra-deps {io.github.hive-agi/propolis {:mvn/version "0.1.5"}}}
 
   ;; :cljw-test: test/ and the test libraries, joined to :cljw by `bb test:cljw`
   ;; (scripts/test-cljw.sh: cljw -A:cljw:cljw-test -m bb-mcp.cljw-suite <suite>).
