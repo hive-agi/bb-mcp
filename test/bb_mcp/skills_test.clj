@@ -8,11 +8,12 @@
   (:require [bb-mcp.core :as core]
             [bb-mcp.host.port :as hp]
             [bb-mcp.skills :as skills]
-            [bb-mcp.skills.frontmatter :as fm]
             [bb-mcp.skills.sha256 :as sha256]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]))
+            [clojure.test :refer [deftest is testing]]
+            [propolis.mcp.skills :as ms]
+            [propolis.skills.frontmatter :as fm]))
 
 ;; ── fixtures ────────────────────────────────────────────────────────────────
 
@@ -155,7 +156,7 @@
     (let [{:keys [catalog]} (fixture-catalog)]
       (doseq [{:keys [resources]} (:skills catalog)
               {:keys [uri digest size]} resources
-              :let [path (subs uri (count skills/scheme))
+              :let [path (subs uri (count ms/scheme))
                     bs (skills/read-bytes (io/file @fixture-root path))]]
         (is (= (alength bs) size) uri)
         (is (= (skills/digest bs) digest) uri)
@@ -163,23 +164,12 @@
 
 ;; ── frontmatter and validation ───────────────────────────────────────────────
 
-(deftest frontmatter-is-read-verbatim
-  (is (= {"name" "alpha" "description" "Alpha does a thing. Use when testing." "license" "MIT"
-          "metadata" {"author" "hive" "version" "1.0"}}
-         (:frontmatter (fm/read-skill-md alpha-md))))
-  (is (= {"a" ["x" "y"] "b" "folded text" "c" "kept\nlines\n" "d" nil "e" 3 "f" true}
-         (fm/parse-yaml "a: [x, y]\nb: >-\n  folded\n  text\nc: |\n  kept\n  lines\nd:\ne: 3\nf: true"))))
-
-(deftest yaml-outside-the-subset-is-refused-not-guessed
-  (doseq [y ["description: broken: yaml" "a: &anchor 1" "a: *alias" "a: !tag 1"
-             "a: {b: 1}" "a: 1\na: 2" "a: [[1]]" "- a"]]
-    (is (thrown? clojure.lang.ExceptionInfo (fm/parse-yaml y)) y))
-  (is (thrown? clojure.lang.ExceptionInfo (fm/read-skill-md "no frontmatter")))
-  (is (thrown? clojure.lang.ExceptionInfo (fm/read-skill-md "---\nname: x\n"))))
-
 (deftest validation-follows-the-agent-skills-rules
+  ;; The rules themselves are propolis.skills.spec's (and its conformance
+  ;; cases, run here by bb-mcp.skills-conformance-test); this checks what
+  ;; bb-mcp refuses to serve.
   (let [ok {"name" "pdf-processing" "description" "Does PDFs."}]
-    (is (= [] (skills/validation-errors ok "pdf-processing")))
+    (is (= [] (skills/frontmatter-errors ok "pdf-processing")))
     (doseq [[label fm dir] [["uppercase" (assoc ok "name" "PDF") "PDF"]
                             ["leading hyphen" (assoc ok "name" "-pdf") "-pdf"]
                             ["double hyphen" (assoc ok "name" "pdf--x") "pdf--x"]
@@ -193,8 +183,12 @@
                             ["long compatibility" (assoc ok "compatibility" (apply str (repeat 501 \c)))
                              "pdf-processing"]
                             ["metadata not a map" (assoc ok "metadata" "x") "pdf-processing"]]]
-      (is (seq (skills/validation-errors fm dir)) label)))
-  (is (= ["primer"] (skills/extra-fields {"name" "a" "description" "b" "primer" "p"}))))
+      (is (seq (skills/frontmatter-errors fm dir)) label)))
+  (testing "a field outside the spec is a warning here, not a refusal"
+    (let [fm {"name" "a" "description" "b" "primer" "p"}]
+      (is (= [] (skills/frontmatter-errors fm "a")))
+      (is (= [{:code :frontmatter/unexpected-fields :level :warning}]
+             (mapv #(select-keys % [:code :level]) (skills/frontmatter-findings fm "a")))))))
 
 (deftest invalid-skills-are-skipped-and-logged
   (let [{:keys [catalog logged]} (fixture-catalog)]
@@ -427,17 +421,10 @@
         logged (atom [])]
     (spit (io/file (doto (io/file dir "many") .mkdirs) "SKILL.md")
           "---\nname: many\ndescription: Too many files.\n---\n")
-    (doseq [i (range (inc skills/max-files))]
+    (doseq [i (range (inc ms/max-files))]
       (spit (io/file dir "many" (str "f" i ".md")) "x"))
     (is (empty? (:skills (skills/build [dir] #(swap! logged conj %)))))
     (is (some #(str/includes? % "file limit") @logged))))
-
-(deftest block-scalar-chomping-matches-yaml
-  (is (= "x\n\n" (get (fm/parse-yaml "a: |+\n  x\n\n") "a")) "keep at the end of the document")
-  (is (= "x\n\n\n" (get (fm/parse-yaml "a: |+\n  x\n\n\nb: 1") "a")) "keep before a key")
-  (is (= "x\n" (get (fm/parse-yaml "a: |\n  x\n\n") "a")) "clip")
-  (is (= "x" (get (fm/parse-yaml "a: |-\n  x\n\n") "a")) "strip")
-  (is (= "x y\n\n" (get (fm/parse-yaml "a: >+\n  x\n  y\n\nb: 1") "a")) "folded keep"))
 
 (deftest the-checkout-comes-from-the-source-file
   (is (= "/src/bb-mcp" (.getPath (skills/checkout-from-source "/src/bb-mcp/src/bb_mcp/skills.clj"))))

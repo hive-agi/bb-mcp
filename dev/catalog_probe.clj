@@ -9,10 +9,10 @@
   (println "built ms" (- (System/currentTimeMillis) t0))
   (doseq [{:keys [uri resources]} (:skills cat)]
     (println uri (count resources) (:digest (first resources)) (:size (first resources))))
-  (println "get" (keys (skills/get-result cat {:uri "skill://hive/SKILL.md"})))
-  (println "miss" (skills/get-result cat {:uri "skill://nope/SKILL.md"}))
+  (println "get" (keys (skills/get-result (:skills cat) {:uri "skill://hive/SKILL.md"})))
+  (println "miss" (skills/get-result (:skills cat) {:uri "skill://nope/SKILL.md"}))
   (println "read" (some-> (skills/read-content cat "skill://guards/SKILL.md") :text count))
   (println "page" (binding [skills/*page-size* 3]
-                    (let [p (skills/list-result cat {})]
+                    (let [p (skills/list-result (:skills cat) {})]
                       [(count (:skills p)) (:nextCursor p)])))
   (println "b64" (skills/base64 (.getBytes "Man" "UTF-8")) (skills/base64 (.getBytes "Ma" "UTF-8"))))

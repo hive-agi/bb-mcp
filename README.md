@@ -491,20 +491,23 @@ still match the manifest. A file edited since the catalog was built answers
 Roots are read in that order, and the first root to serve a name keeps it. The
 catalog is built on the first skills request and kept for the session.
 
-**Validation.** Each skill is checked when it is loaded, against the rules of
-the reference validator (`skills-ref validate`): `name` is 1-64 characters of
-`a-z`, `0-9` and `-`, with no leading, trailing or double hyphen, and equals its
-directory name; `description` is 1-1024 characters; `compatibility`, if set, is
-at most 500 characters; `metadata` is a mapping. The limits SEP-2640 sets also
-apply: at most 512 files and 16 MiB per skill. A skill that fails is skipped
-and the reason is logged on stderr (`bb-mcp: skill <dir> skipped: ...`).
-Frontmatter fields outside the spec (`primer`, `memory` in the seed pack) are
-logged and served as written, because the extension passes frontmatter through
-verbatim. Hidden files, and files whose names cannot be URI segments, are left
-out of the skill and named in the log.
+**Validation.** Each skill is checked when it is loaded by
+`propolis.skills.spec` (propolis, which follows the reference validator
+`skills-ref validate`): `name` is 1-64 lowercase letters, digits and `-`, with
+no leading, trailing or double hyphen, and equals its directory name;
+`description` is 1-1024 characters; `compatibility`, if set, is 1-500
+characters; `metadata` maps strings to strings. The limits SEP-2640 sets also
+apply (`propolis.mcp.skills`): at most 512 files and 16 MiB per skill. A skill
+that fails is skipped and the reason is logged on stderr (`bb-mcp: skill <dir>
+skipped: ...`). Frontmatter fields outside the spec are an error in propolis,
+but bb-mcp only logs them and serves them as written, because the extension
+passes frontmatter through verbatim (`bb-mcp.skills/tolerated`). Hidden files,
+and files whose names cannot be URI segments, are left out of the skill and
+named in the log. The propolis conformance cases run in bb-mcp's tests on bb
+and on cljw (`bb-mcp.skills-conformance-test`).
 
-ClojureWasm has no YAML library, so frontmatter is read by a strict subset
-reader (`bb-mcp.skills.frontmatter`): block mappings and sequences, flow
+ClojureWasm has no YAML library, so frontmatter is read by propolis' strict
+subset reader (`propolis.skills.frontmatter`): block mappings and sequences, flow
 sequences of scalars, quoted and plain scalars, and block scalars. Anything
 outside that subset is refused instead of guessed at. Anchors, tags, flow
 mappings and an unquoted value containing `: ` are all refused. A host
