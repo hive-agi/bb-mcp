@@ -1,9 +1,9 @@
 {:paths ["src" "test"]
  :deps {;; cheshire is built into babashka
-        io.github.hive-agi/hive-test {:mvn/version "0.5.5"}
+        io.github.hive-agi/hive-test {:mvn/version "0.6.3"}
         ;; A library src/ requires must also be in deps.edn's :cljw alias:
         ;; the default runtime (cljw) does not read this file.
-        io.github.hive-agi/propolis {:mvn/version "0.1.5"}}
+        io.github.hive-agi/propolis {:mvn/version "0.1.6"}}
  :tasks
  {:requires ([babashka.fs :as fs])
 
