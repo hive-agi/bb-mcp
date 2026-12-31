@@ -22,7 +22,8 @@
             [propolis.core.errors :as errors]
             [propolis.mcp.methods :as methods]
             [propolis.mcp.revisions :as revisions]
-            [propolis.mcp.results :as results]))
+            [propolis.mcp.results :as results]
+            [propolis.skills.ports :as skill-ports]))
 
 ;; Tool call logging — tail -f /tmp/bb-mcp.log to see MCP traffic
 (defn log-user
@@ -492,20 +493,21 @@
       (proto/json-rpc-error id :jsonrpc/internal-error (str "Resource source unavailable: " (ex-message e))))))
 
 (defn- skills-answer
-  "The response to a skills/ request: `(answer catalog params)` as the
-   result, its {:error {:code :message :data}} as a JSON-RPC error, and a
-   catalog that cannot be built as -32603. The results carry the 2026-07-28
-   fields (resultType, ttlMs, cacheScope) in every revision: the extension
-   is specified against that revision and its schema requires them."
+  "The response to a skills/ request: `(answer skills params)` over the
+   entries the skill source lists, its {:error {:code :message :data}} as a
+   JSON-RPC error, and a source that cannot list (an error value from
+   propolis.skills.ports/list-skills) as -32603. The results carry the
+   2026-07-28 fields (resultType, ttlMs, cacheScope) in every revision: the
+   extension is specified against that revision and its schema requires
+   them."
   [id params answer]
-  (try
-    (let [result (answer (skills/*catalog*) (or params {}))]
-      (if-let [{:keys [code message data]} (:error result)]
-        (proto/json-rpc-error id code message data)
-        (proto/json-rpc-response id result)))
-    (catch Exception e
-      (proto/json-rpc-error id :jsonrpc/internal-error
-                            (str "Skills unavailable: " (ex-message e))))))
+  (let [listed (skill-ports/list-skills (skills/source))]
+    (if (errors/error? listed)
+      (proto/json-rpc-error id :jsonrpc/internal-error (:message listed))
+      (let [result (answer listed (or params {}))]
+        (if-let [{:keys [code message data]} (:error result)]
+          (proto/json-rpc-error id code message data)
+          (proto/json-rpc-response id result))))))
 
 (defmethod handle-method "skills/list" [{:keys [id params]}]
   (skills-answer id params skills/list-result))
@@ -513,23 +515,33 @@
 (defmethod handle-method "skills/get" [{:keys [id params]}]
   (skills-answer id params skills/get-result))
 
+(defn- read-skill-file
+  "The resources/read response for skill:// `uri`, read through the skill
+   source: the content, -32602 for a file the source does not list
+   (SEP-2640, whatever the session's revision), -32603 for one it cannot
+   read or that changed since it was listed."
+  [id uri revision]
+  (let [content (skill-ports/read-skill-file (skills/source) uri)]
+    (cond
+      (errors/error? content)
+      (proto/json-rpc-error id :jsonrpc/internal-error (str "Resource read failed: " (:message content)))
+      (nil? content)
+      (proto/json-rpc-error id :jsonrpc/invalid-params (str "No skill file is served at " uri) {:uri uri})
+      :else (proto/resources-read-response id content revision))))
+
 (defmethod handle-method "resources/read" [{:keys [id params] :as msg}]
   (let [uri (:uri params)
         revision (session-revision msg)]
-    (if-not (and (string? uri) (not (str/blank? uri)))
+    (cond
+      (not (and (string? uri) (not (str/blank? uri))))
       (proto/json-rpc-error id :jsonrpc/invalid-params "Resource URI must be a non-blank string")
+      (skills/skill-uri? uri) (read-skill-file id uri revision)
+      :else
       (try
-        (if-let [content (if (skills/skill-uri? uri)
-                           (skills/read-content (skills/*catalog*) uri)
-                           (resources/read-resource resources/*source* uri))]
+        (if-let [content (resources/read-resource resources/*source* uri)]
           (proto/resources-read-response id content revision)
-          (if (skills/skill-uri? uri)
-            ;; SEP-2640: a skill file the server does not serve is -32602
-            ;; whatever the session's revision.
-            (proto/json-rpc-error id :jsonrpc/invalid-params
-                                  (str "No skill file is served at " uri) {:uri uri})
-            (errors/->jsonrpc id (assoc (results/resource-not-found revision uri)
-                                        :message (str "Resource not found: " uri)))))
+          (errors/->jsonrpc id (assoc (results/resource-not-found revision uri)
+                                      :message (str "Resource not found: " uri))))
         (catch Exception e
           (proto/json-rpc-error id :jsonrpc/internal-error (str "Resource read failed: " (ex-message e))))))))
 
@@ -563,14 +575,6 @@
                                          proto/protocol-version-key)]
     (revisions/negotiate proto/supported-revisions :meta requested)))
 
-(defn- dropped-in?
-  "True when `method` is one the protocol defines but `revision` no longer
-   has (initialize and ping in 2026-07-28). A method the table does not know
-   is not dropped: it goes to `handle-method`, which answers for it."
-  [revision method]
-  (and (contains? methods/by-name method)
-       (not (contains? (methods/methods-in revision) method))))
-
 (defn handle-request
   "Answer `msg` in the revision it belongs to: its own when it names one in
    `params._meta` (2026-07-28, see `request-revision`), else its session's.
@@ -582,7 +586,9 @@
     (cond
       (nil? agreed) (handle-method msg)
       (errors/error? agreed) (when (some? id) (errors/->jsonrpc id agreed))
-      (dropped-in? agreed method) (method-not-found id method)
+      ;; propolis: initialize and ping in 2026-07-28; never an extension
+      ;; method (skills/*), which is agreed per capability.
+      (methods/dropped-in? agreed method) (method-not-found id method)
       :else (handle-method (assoc msg :session/revision agreed)))))
 
 ;; Main loop

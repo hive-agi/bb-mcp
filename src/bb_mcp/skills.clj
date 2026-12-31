@@ -9,96 +9,65 @@
    the entries, skills/get answers one by URI, and resources/read serves
    every listed file under skill://.
 
-   Each skill is validated against the agentskills.io frontmatter rules (the
-   reference validator, skills-ref) when it is loaded; an invalid one is
-   skipped and its reason logged, never served. Roots come from
-   BB_MCP_SKILL_ROOTS, else the default packs (`default-roots`), and
+   What a skill is lives in propolis: the frontmatter reader
+   (propolis.skills.frontmatter), the Agent Skills rules
+   (propolis.skills.spec), and the SEP-2640 constants, URIs, digests,
+   cursors, results and errors (propolis.mcp.skills). This namespace keeps
+   what is bb-mcp's: the roots, the catalog and its cache, the filesystem,
+   and serving them as a propolis ISkillSource (`->CatalogSource`).
+
+   Each skill is checked against the Agent Skills rules when it is loaded;
+   an invalid one is skipped and its reason logged, never served. Fields
+   outside the spec are only warned about (see `tolerated`). Roots come
+   from BB_MCP_SKILL_ROOTS, else the default packs (`default-roots`), and
    extensions add theirs with `register-root!`. The catalog is built on
    first use and rebuilt only when `reload!` is called.
 
    Runs on cljw as well as babashka: files are read a byte at a time and
-   hashed by `bb-mcp.skills.sha256`, frontmatter is read by
-   `bb-mcp.skills.frontmatter`."
-  (:require [bb-mcp.skills.frontmatter :as fm]
-            [bb-mcp.skills.sha256 :as sha256]
+   hashed by `bb-mcp.skills.sha256`."
+  (:require [bb-mcp.skills.sha256 :as sha256]
             [clojure.java.io :as io]
-            [clojure.string :as str]))
-
-(def extension-id
-  "The extension identifier servers declare under capabilities.extensions."
-  "io.modelcontextprotocol/skills")
-
-(def scheme "skill://")
+            [clojure.string :as str]
+            [malli.core :as m]
+            [propolis.core.errors :as errors]
+            [propolis.mcp.skills :as ms]
+            [propolis.skills.frontmatter :as fm]
+            [propolis.skills.ports :as ports]
+            [propolis.skills.spec :as spec]))
 
 ;; ---------------------------------------------------------------------------
-;; Validation: the agentskills.io rules, as the skills-ref validator applies them
+;; Validation: propolis.skills.spec, with this server's tolerance
 
-(def allowed-fields
-  "The frontmatter fields the Agent Skills specification defines."
-  #{"name" "description" "license" "allowed-tools" "metadata" "compatibility"})
+(def tolerated
+  "Finding codes propolis.skills.spec counts as errors that this server
+   only warns about. The frontmatter is served verbatim and the extension
+   passes every field through, so a skill with a field outside the spec
+   (hive-mcp's packs once carried `primer`) is still served."
+  #{:frontmatter/unexpected-fields})
 
-(def max-name 64)
-(def max-description 1024)
-(def max-compatibility 500)
-
-(defn- name-errors [name dir-name]
-  (cond
-    (not (and (string? name) (not (str/blank? name))))
-    ["field 'name' must be a non-empty string"]
-
-    :else
-    (cond-> []
-      (> (count name) max-name)
-      (conj (str "name '" name "' exceeds " max-name " characters"))
-      (not (re-matches #"[a-z0-9-]+" name))
-      (conj (str "name '" name "' may only hold lowercase letters, digits and hyphens"))
-      (or (str/starts-with? name "-") (str/ends-with? name "-"))
-      (conj "name cannot start or end with a hyphen")
-      (str/includes? name "--")
-      (conj "name cannot contain consecutive hyphens")
-      (not= name dir-name)
-      (conj (str "directory name '" dir-name "' must match skill name '" name "'")))))
-
-(defn validation-errors
-  "The reasons frontmatter map `fm` (string keys) of the skill in directory
-   `dir-name` breaks the Agent Skills specification; empty when it is valid.
-   The same checks as skills-ref's validator, except that extra fields are
-   only warned about (see `extra-fields`): the frontmatter is served
-   verbatim and the MCP extension passes every field through. Pure."
+(defn frontmatter-findings
+  "propolis.skills.spec/findings of frontmatter map `fm` (string keys) of
+   the skill in directory `dir-name`, with the `tolerated` codes lowered to
+   warnings. Pure."
   [fm dir-name]
-  (let [{:strs [name description compatibility metadata]} fm]
-    (cond-> []
-      (not (contains? fm "name")) (conj "missing required field: name")
-      (contains? fm "name") (into (name-errors name dir-name))
-      (not (contains? fm "description")) (conj "missing required field: description")
-      (and (contains? fm "description")
-           (not (and (string? description) (not (str/blank? description)))))
-      (conj "field 'description' must be a non-empty string")
-      (and (string? description) (> (count description) max-description))
-      (conj (str "description exceeds " max-description " characters"))
-      (and (contains? fm "compatibility") (not (string? compatibility)))
-      (conj "field 'compatibility' must be a string")
-      (and (string? compatibility) (> (count compatibility) max-compatibility))
-      (conj (str "compatibility exceeds " max-compatibility " characters"))
-      (and (contains? fm "metadata") (not (map? metadata)))
-      (conj "field 'metadata' must be a mapping"))))
+  (mapv #(cond-> % (tolerated (:code %)) (assoc :level :warning))
+        (spec/findings fm dir-name)))
 
-(defn extra-fields
-  "Frontmatter keys of `fm` the Agent Skills specification does not define,
-   sorted. Pure."
-  [fm]
-  (vec (sort (remove allowed-fields (keys fm)))))
+(m/=> frontmatter-findings [:=> [:cat :map [:maybe :string]] spec/Findings])
+
+(defn frontmatter-errors
+  "The reasons frontmatter `fm` of the skill in `dir-name` is not served;
+   empty when it is. Pure."
+  [fm dir-name]
+  (spec/errors-only (frontmatter-findings fm dir-name)))
+
+(m/=> frontmatter-errors [:=> [:cat :map [:maybe :string]] spec/Problems])
+
+(defn- warnings-of [findings]
+  (into [] (comp (filter #(= :warning (:level %))) (map :message)) findings))
 
 ;; ---------------------------------------------------------------------------
 ;; Files: raw bytes, digests, content
-
-(def max-files
-  "Resources per skill a conforming host must accept (SEP-2640 Limits)."
-  512)
-
-(def max-bytes
-  "Total file size per skill a conforming host must accept: 16 MiB."
-  16777216)
 
 (def ^:private segment
   "A path segment this server serves under skill://: visible ASCII without
@@ -124,7 +93,7 @@
 (defn digest
   "`sha256:<64 lowercase hex>` of `bs`, as SEP-2640 formats it. Pure."
   [bs]
-  (str "sha256:" (sha256/hex bs)))
+  (ms/digest (sha256/hex bs)))
 
 (def ^:private b64
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
@@ -253,8 +222,8 @@
             regular (filter #(.isFile %) inside)
             files (into files (map (fn [c] [(rel c) (canon-of (.getPath c))])) regular)]
         (cond
-          (> (count files) max-files)
-          {:error (str "more than " max-files " files exceed the " max-files "-file limit")}
+          (> (count files) ms/max-files)
+          {:error (str "more than " ms/max-files " files exceed the " ms/max-files "-file limit")}
           (and (seq dirs) (>= (count segs) max-depth))
           {:error (str "directories nested deeper than " max-depth " levels")}
           :else
@@ -267,10 +236,23 @@
 ;; ---------------------------------------------------------------------------
 ;; Loading one skill, one root, a catalog
 
-(defn skill-uri
-  "The URI of the SKILL.md of the skill at `skill-path`."
-  [skill-path]
-  (str scheme skill-path "/SKILL.md"))
+(defn- check-skill-md
+  "{:fm frontmatter :warnings [...]} of the SKILL.md text `text` of the skill
+   in directory `dir-name`, or {:error reason}: read by
+   propolis.skills.frontmatter, checked by `frontmatter-findings`, and its
+   name equal to the last segment of its uri, as SEP-2640 requires."
+  [text dir-name]
+  (let [parsed (try {:fm (:frontmatter (fm/read-skill-md text))}
+                    (catch Exception e {:error (ex-message e)}))
+        fm (:fm parsed)
+        findings (when fm (frontmatter-findings fm dir-name))
+        errors (spec/errors-only findings)]
+    (cond
+      (:error parsed) {:error (str "SKILL.md: " (:error parsed))}
+      (seq errors) {:error (str/join "; " errors)}
+      (not (ms/name-matches-uri? {:uri (ms/skill-uri dir-name) :frontmatter fm}))
+      {:error (str "name '" (get fm "name") "' must equal its directory name '" dir-name "'")}
+      :else {:fm fm :warnings (warnings-of findings)})))
 
 (defn load-skill
   "{:entry Skill :files {uri {:path :digest :size :mimeType}}} for the skill
@@ -285,7 +267,7 @@
   [dir root-canon]
   (let [dir-name (.getName dir)
         canon (get (canonical-paths [(.getPath dir)]) (.getPath dir))
-        md (io/file dir "SKILL.md")]
+        md (io/file dir ms/skill-file)]
     (cond
       (not (segment-ok? dir-name))
       {:error (str "directory name '" dir-name "' cannot be a skill:// path segment")}
@@ -298,42 +280,36 @@
 
       :else
       (let [{:keys [files skipped error]} (files-under dir canon)
-            md-canon (some (fn [[p c]] (when (= "SKILL.md" p) c)) files)
+            md-canon (some (fn [[p c]] (when (= ms/skill-file p) c)) files)
             sizes (when-not error (mapv (fn [[_ c]] (.length (io/file c))) files))
             total (reduce + 0 sizes)]
         (cond
           error {:error error}
           (nil? md-canon) {:error "SKILL.md resolves outside the skill"}
-          (> total max-bytes) {:error (str total " bytes exceed the " max-bytes "-byte limit")}
+          (not (ms/within-limits? (count files) total))
+          {:error (str total " bytes exceed the " ms/max-bytes "-byte limit")}
           :else
           (let [md-bytes (read-bytes (io/file md-canon))
-                parsed (try {:fm (:frontmatter (fm/read-skill-md (or (utf8-text md-bytes) "")))}
-                            (catch Exception e {:error (ex-message e)}))
-                errors (when-let [fm (:fm parsed)] (validation-errors fm dir-name))]
-            (cond
-              (:error parsed) {:error (str "SKILL.md: " (:error parsed))}
-              (seq errors) {:error (str/join "; " errors)}
-              :else
-              (let [frontmatter (:fm parsed)
-                    loaded (mapv (fn [[path c]]
-                                   (let [bs (if (= "SKILL.md" path) md-bytes (read-bytes (io/file c)))]
-                                     {:uri (str scheme dir-name "/" path)
+                checked (check-skill-md (or (utf8-text md-bytes) "") dir-name)]
+            (if (:error checked)
+              checked
+              (let [loaded (mapv (fn [[path c]]
+                                   (let [bs (if (= ms/skill-file path) md-bytes (read-bytes (io/file c)))]
+                                     {:uri (ms/file-uri dir-name path)
                                       :path c
                                       :digest (digest bs)
                                       :size (alength ^bytes bs)
                                       :mimeType (mime-type path)}))
                                  files)]
-                {:entry {:uri (skill-uri dir-name)
-                         :frontmatter frontmatter
+                {:entry {:uri (ms/skill-uri dir-name)
+                         :frontmatter (:fm checked)
                          :resources (mapv #(select-keys % [:uri :digest :size]) loaded)}
                  :files (into {} (map (juxt :uri #(dissoc % :uri))) loaded)
-                 :warnings (cond-> []
-                             (seq (extra-fields frontmatter))
-                             (conj (str "fields outside the Agent Skills spec, served as written: "
-                                        (str/join ", " (extra-fields frontmatter))))
+                 :warnings (cond-> (:warnings checked)
                              (seq skipped)
                              (conj (str "left out (hidden, not a URI segment, or resolving outside the skill): "
                                         (str/join ", " skipped))))}))))))))
+
 
 (defn build
   "The catalog of the skill `roots` (directories holding <name>/SKILL.md),
@@ -479,55 +455,8 @@
 (def ^:dynamic *catalog*
   "Fn returning the catalog the handlers serve; bind to a fixed one in tests."
   catalog)
-
 ;; ---------------------------------------------------------------------------
-;; Answers: skills/list, skills/get, resources/read of skill:// URIs
-
-(def ^:dynamic *page-size*
-  "Entries per skills/list page."
-  50)
-
-(def cache-fields
-  "CacheableResult fields of every skills result. The catalog changes only
-   when a root is added or `reload!` runs, but ttlMs 0 keeps a client from
-   holding a stale manifest; private, as every list this server sends."
-  {:resultType "complete" :ttlMs 0 :cacheScope "private"})
-
-(defn- cursor-offset
-  "The offset an opaque `cursor` names, nil for no cursor, :invalid for a
-   cursor this server did not issue."
-  [cursor]
-  (cond
-    (nil? cursor) nil
-    (and (string? cursor) (re-matches #"skills:[0-9]{1,9}" cursor)) (parse-long (subs cursor 7))
-    :else :invalid))
-
-(defn list-result
-  "The skills/list result for `params` against catalog `cat`, or
-   {:error {:code :message}}. Entries are atomic: a page never splits one."
-  [cat params]
-  (let [offset (cursor-offset (:cursor params))
-        skills (:skills cat)]
-    (if (or (= :invalid offset) (and offset (> offset (count skills))))
-      {:error {:code -32602 :message (str "Invalid cursor: " (pr-str (:cursor params)))}}
-      (let [from (or offset 0)
-            to (min (count skills) (+ from *page-size*))]
-        (cond-> (assoc cache-fields :skills (subvec skills from to))
-          (< to (count skills)) (assoc :nextCursor (str "skills:" to)))))))
-
-(defn get-result
-  "The skills/get result for `params` against catalog `cat`, or
-   {:error {:code :message}}: -32602 for a URI that names no served skill."
-  [cat params]
-  (let [uri (:uri params)]
-    (if-let [entry (and (string? uri) (get-in cat [:by-uri uri]))]
-      (assoc cache-fields :skill entry)
-      {:error {:code -32602
-               :message (str "No skill is served at " (if (string? uri) uri (pr-str uri)))
-               :data {:uri uri}}})))
-
-(defn skill-uri? [uri]
-  (and (string? uri) (str/starts-with? uri scheme)))
+;; Serving: the catalog as a propolis ISkillSource
 
 (defn read-content
   "The resources/read content of the skill file `uri` in catalog `cat`: text
@@ -546,14 +475,73 @@
         {:uri uri :mimeType mimeType :text text}
         {:uri uri :mimeType mimeType :blob (base64 bs)}))))
 
+(defrecord CatalogSource [catalog-fn]
+  ports/ISkillSource
+  (list-skills [_]
+    (try (:skills (catalog-fn))
+         (catch Exception e (ms/unavailable (str (ex-message e))))))
+  (read-skill-file [_ uri]
+    (try (read-content (catalog-fn) uri)
+         (catch Exception e
+           (errors/error :jsonrpc/internal-error {:message (str (ex-message e))})))))
+
+(defn source
+  "The ISkillSource the handlers serve: the catalog `*catalog*` answers."
+  []
+  (->CatalogSource *catalog*))
+
+;; ---------------------------------------------------------------------------
+;; Answers: skills/list, skills/get (propolis.mcp.skills, in this server's
+;; wire order)
+
+(def ^:dynamic *page-size*
+  "Entries per skills/list page."
+  50)
+
+(defn- in-wire-order
+  "`result` with the CacheableResult fields first, as this server has always
+   written them, then `k`, then :nextCursor when present."
+  [result k]
+  (cond-> (array-map :resultType (:resultType result) :ttlMs (:ttlMs result)
+                     :cacheScope (:cacheScope result) k (get result k))
+    (contains? result :nextCursor) (assoc :nextCursor (:nextCursor result))))
+
+(defn- answer-error
+  "An error value as the {:error {:code :message :data?}} handlers read."
+  [e keep-data?]
+  {:error (cond-> (select-keys e [:code :message])
+            (and keep-data? (contains? e :data)) (assoc :data (:data e)))})
+
+(defn list-result
+  "The skills/list result for `params` over the Skill entries `skills`, or
+   {:error {:code :message}}: propolis.mcp.skills/list-result paged by
+   `*page-size*`. Entries are atomic: a page never splits one. The
+   invalid-cursor error goes out without the :data propolis adds, as it
+   always has."
+  [skills params]
+  (let [r (ms/list-result skills params {:page-size *page-size*})]
+    (if (errors/error? r)
+      (answer-error r false)
+      (in-wire-order r :skills))))
+
+(defn get-result
+  "The skills/get result for `params` over the Skill entries `skills`, or
+   {:error {:code :message :data}}: -32602 for a URI that names no served
+   skill."
+  [skills params]
+  (let [r (ms/get-result (into {} (map (juxt :uri identity)) skills) params)]
+    (if (errors/error? r)
+      (answer-error r true)
+      (in-wire-order r :skill))))
+
+(defn skill-uri?
+  "True when `uri` is under the skill:// scheme."
+  [uri]
+  (ms/skill-uri? uri))
+
 (defn resource-descriptors
   "resources/list descriptors of the SKILL.md of every skill in `cat`, so a
    client without the extension still finds them (SEP-2640 Resource
    Metadata: name and description from the frontmatter)."
   [cat]
-  (mapv (fn [{:keys [uri frontmatter]}]
-          {:uri uri
-           :name (get frontmatter "name")
-           :description (get frontmatter "description")
-           :mimeType "text/markdown"})
-        (:skills cat)))
+  (mapv ms/resource-descriptor (:skills cat)))

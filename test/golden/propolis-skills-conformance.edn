@@ -1,0 +1,177 @@
+;; Agent Skills conformance cases: SKILL.md texts and what a validator must
+;; say about them. Read by propolis.skills.spec's tests on every runtime, and
+;; by any other implementation (conformance.json is the same data as JSON,
+;; for Go and others; a test keeps the two equal).
+;;
+;; Each case:
+;;   :id        unique name
+;;   :dir       the skill's directory name (the name must equal it)
+;;   :skill-md  the full SKILL.md text
+;;   :codes     every finding, in order (errors and warnings), as
+;;              propolis.skills.spec/codes names them
+;;   :problems  the messages of the errors, in order (skills-ref wording)
+;;   :messages  :exact (compare :problems) or :codes-only (the message quotes
+;;              a YAML reader's own error text, which differs per reader)
+;;   :requires  capabilities the case needs; "nfkc": a runtime without NFKC
+;;              (ClojureWasm) skips it
+;; A valid skill has no :error finding (:problems []).
+{:version 1
+ :spec "https://agentskills.io/specification"
+ :reference "github.com/agentskills/agentskills skills-ref/src/skills_ref/validator.py"
+ :cases
+ [{:id "valid-minimal" :dir "pdf-processing"
+   :skill-md "---\nname: pdf-processing\ndescription: Extract PDF text. Use when handling PDFs.\n---\n\n# PDF\n"
+   :codes [] :problems [] :messages :exact}
+
+  {:id "valid-every-field" :dir "pdf-processing"
+   :skill-md "---\nname: pdf-processing\ndescription: Extract PDF text, fill forms, merge files. Use when handling PDFs.\nlicense: Apache-2.0\ncompatibility: Requires git, docker, jq, and access to the internet\nmetadata:\n  author: example-org\n  version: \"1.0\"\nallowed-tools: Bash(git:*) Bash(jq:*) Read\n---\n\nBody.\n"
+   :codes [] :problems [] :messages :exact}
+
+  {:id "valid-quoted-colon" :dir "beta"
+   :skill-md "---\nname: beta\ndescription: 'Beta: quoted, with a colon.'\n---\nBeta.\n"
+   :codes [] :problems [] :messages :exact}
+
+  {:id "no-frontmatter" :dir "x"
+   :skill-md "# Just markdown\n"
+   :codes [:frontmatter/missing]
+   :problems ["SKILL.md must start with YAML frontmatter (---)"] :messages :exact}
+
+  {:id "unclosed-frontmatter" :dir "x"
+   :skill-md "---\nname: x\ndescription: Never closed.\n"
+   :codes [:frontmatter/unclosed]
+   :problems ["SKILL.md frontmatter not properly closed with ---"] :messages :exact}
+
+  {:id "invalid-yaml" :dir "delta"
+   :skill-md "---\nname: delta\ndescription: broken: yaml\n---\n"
+   :codes [:frontmatter/invalid-yaml]
+   :problems ["Invalid YAML in frontmatter: frontmatter line 3: a plain value cannot contain ': '; quote it: \"broken: yaml\""]
+   :messages :codes-only}
+
+  {:id "frontmatter-not-a-mapping" :dir "x"
+   :skill-md "---\n- a\n- b\n---\n"
+   :codes [:frontmatter/not-a-mapping]
+   :problems ["SKILL.md frontmatter must be a YAML mapping"] :messages :exact}
+
+  {:id "unexpected-field" :dir "alpha"
+   :skill-md "---\nname: alpha\ndescription: Alpha. Use when testing.\nprimer: p\n---\n"
+   :codes [:frontmatter/unexpected-fields]
+   :problems ["Unexpected fields in frontmatter: primer. Only ['allowed-tools', 'compatibility', 'description', 'license', 'metadata', 'name'] are allowed."]
+   :messages :exact}
+
+  {:id "name-missing" :dir "x"
+   :skill-md "---\ndescription: No name.\n---\n"
+   :codes [:name/missing]
+   :problems ["Missing required field in frontmatter: name"] :messages :exact}
+
+  {:id "name-not-a-string" :dir "123"
+   :skill-md "---\nname: 123\ndescription: A number.\n---\n"
+   :codes [:name/not-a-string]
+   :problems ["Field 'name' must be a non-empty string"] :messages :exact}
+
+  {:id "name-empty" :dir "x"
+   :skill-md "---\nname: \"\"\ndescription: Empty name.\n---\n"
+   :codes [:name/empty]
+   :problems ["Field 'name' must be a non-empty string"] :messages :exact}
+
+  {:id "name-uppercase" :dir "PDF-Processing"
+   :skill-md "---\nname: PDF-Processing\ndescription: Uppercase.\n---\n"
+   :codes [:name/uppercase]
+   :problems ["Skill name 'PDF-Processing' must be lowercase"] :messages :exact}
+
+  {:id "name-leading-hyphen" :dir "-pdf"
+   :skill-md "---\nname: -pdf\ndescription: Leading hyphen.\n---\n"
+   :codes [:name/edge-hyphen]
+   :problems ["Skill name cannot start or end with a hyphen"] :messages :exact}
+
+  {:id "name-trailing-hyphen" :dir "pdf-"
+   :skill-md "---\nname: pdf-\ndescription: Trailing hyphen.\n---\n"
+   :codes [:name/edge-hyphen]
+   :problems ["Skill name cannot start or end with a hyphen"] :messages :exact}
+
+  {:id "name-double-hyphen" :dir "pdf--processing"
+   :skill-md "---\nname: pdf--processing\ndescription: Double hyphen.\n---\n"
+   :codes [:name/double-hyphen]
+   :problems ["Skill name cannot contain consecutive hyphens"] :messages :exact}
+
+  {:id "name-invalid-chars" :dir "pdf_processing"
+   :skill-md "---\nname: pdf_processing\ndescription: Underscore.\n---\n"
+   :codes [:name/invalid-chars]
+   :problems ["Skill name 'pdf_processing' contains invalid characters. Only letters, digits, and hyphens are allowed."]
+   :messages :exact}
+
+  {:id "name-too-long" :dir "abcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcde"
+   :skill-md "---\nname: abcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcde\ndescription: Sixty-five characters.\n---\n"
+   :codes [:name/too-long]
+   :problems ["Skill name 'abcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcdeabcde' exceeds 64 character limit (65 chars)"]
+   :messages :exact}
+
+  {:id "name-directory-mismatch" :dir "other"
+   :skill-md "---\nname: pdf-processing\ndescription: Wrong directory.\n---\n"
+   :codes [:name/directory-mismatch]
+   :problems ["Directory name 'other' must match skill name 'pdf-processing'"] :messages :exact}
+
+  {:id "name-several-faults" :dir "x"
+   :skill-md "---\nname: -Bad--Name-\ndescription: Four faults.\n---\n"
+   :codes [:name/uppercase :name/edge-hyphen :name/double-hyphen :name/directory-mismatch]
+   :problems ["Skill name '-Bad--Name-' must be lowercase"
+              "Skill name cannot start or end with a hyphen"
+              "Skill name cannot contain consecutive hyphens"
+              "Directory name 'x' must match skill name '-Bad--Name-'"]
+   :messages :exact}
+
+  {:id "name-unicode-lowercase" :dir "café"
+   :skill-md "---\nname: café\ndescription: Unicode letters pass skills-ref; outside a-z they warn.\n---\n"
+   :codes [:name/non-ascii] :problems [] :messages :exact}
+
+  {:id "name-nfkc-equals-directory" :dir "file"
+   :skill-md "---\nname: ﬁle\ndescription: The fi ligature normalizes to fi under NFKC.\n---\n"
+   :codes [] :problems [] :messages :exact :requires ["nfkc"]}
+
+  {:id "description-missing" :dir "x"
+   :skill-md "---\nname: x\n---\n"
+   :codes [:description/missing]
+   :problems ["Missing required field in frontmatter: description"] :messages :exact}
+
+  {:id "description-empty" :dir "x"
+   :skill-md "---\nname: x\ndescription: \"\"\n---\n"
+   :codes [:description/empty]
+   :problems ["Field 'description' must be a non-empty string"] :messages :exact}
+
+  {:id "description-not-a-string" :dir "x"
+   :skill-md "---\nname: x\ndescription: 42\n---\n"
+   :codes [:description/not-a-string]
+   :problems ["Field 'description' must be a non-empty string"] :messages :exact}
+
+  {:id "description-too-long" :dir "x"
+   :skill-md "---\nname: x\ndescription: description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-\n---\n"
+   :codes [:description/too-long]
+   :problems ["Description exceeds 1024 character limit (1025 chars)"] :messages :exact}
+
+  {:id "compatibility-empty" :dir "x"
+   :skill-md "---\nname: x\ndescription: Empty compatibility.\ncompatibility: \"\"\n---\n"
+   :codes [:compatibility/empty]
+   :problems ["Field 'compatibility' must not be empty when present"] :messages :exact}
+
+  {:id "compatibility-too-long" :dir "x"
+   :skill-md "---\nname: x\ndescription: Long compatibility.\ncompatibility: description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-description-text-is-long-x\n---\n"
+   :codes [:compatibility/too-long]
+   :problems ["Compatibility exceeds 500 character limit (501 chars)"] :messages :exact}
+
+  {:id "compatibility-not-a-string" :dir "x"
+   :skill-md "---\nname: x\ndescription: Compatibility is a list.\ncompatibility: [a, b]\n---\n"
+   :codes [:compatibility/not-a-string]
+   :problems ["Field 'compatibility' must be a string"] :messages :exact}
+
+  {:id "metadata-not-a-map" :dir "x"
+   :skill-md "---\nname: x\ndescription: Metadata is a string.\nmetadata: oops\n---\n"
+   :codes [:metadata/not-a-map]
+   :problems ["Field 'metadata' must be a mapping of string keys to string values"] :messages :exact}
+
+  {:id "metadata-non-string-value" :dir "x"
+   :skill-md "---\nname: x\ndescription: Metadata value is a number.\nmetadata:\n  count: 3\n---\n"
+   :codes [:metadata/non-string-value]
+   :problems ["metadata value for \"count\" must be a string, got 3"] :messages :exact}
+
+  {:id "license-not-a-string" :dir "x"
+   :skill-md "---\nname: x\ndescription: License is a list.\nlicense: [MIT]\n---\n"
+   :codes [:license/not-a-string] :problems [] :messages :exact}]}
